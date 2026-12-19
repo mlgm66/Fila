@@ -239,7 +239,8 @@ private final class PermissionGroupCell: UITableViewCell {
         }
         contentView.addSubview(stack)
         stack.snp.makeConstraints { make in
-            make.edges.equalTo(contentView.layoutMarginsGuide)
+            make.leading.trailing.equalTo(contentView.layoutMarginsGuide)
+            make.top.bottom.equalToSuperview().inset(FilaUI.Spacing.small)
         }
     }
 

@@ -250,6 +250,7 @@ public protocol LocalFileAccess: AnyObject, Sendable {
     /// `jobEvents` like any other job's. Stopping a search early is
     /// `cancelJob`.
     func startJob(_ job: JobRequest) async throws -> LocalJobID
+    func lookupJob(_ taskID: UUID) async throws -> (LocalJobID, JobSnapshot)
     func cancelJob(_ identifier: LocalJobID) async throws
 
     /// The *other* process's log after `sequence`, and the level it should

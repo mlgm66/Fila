@@ -26,6 +26,9 @@ final class MediaPlayerViewController: TabContentViewController {
 
     private var media: DescriptorAsset?
     private var player: AVPlayer?
+    private var coreAudio: AVAudioPlayer?
+    private var audioLoad: Task<Void, Never>?
+    private var audioTick: Task<Void, Never>?
     private var nowPlaying: AudioNowPlayingSession?
     private var observations: [NSKeyValueObservation] = []
     private var notifications: [NSObjectProtocol] = []
@@ -71,6 +74,8 @@ final class MediaPlayerViewController: TabContentViewController {
     }
 
     deinit {
+        audioLoad?.cancel()
+        audioTick?.cancel()
         queueTask?.cancel()
         trackTask?.task.cancel()
         fullscreenSeekCheck?.cancel()
@@ -97,7 +102,7 @@ final class MediaPlayerViewController: TabContentViewController {
         }
 
         do {
-            configurePlayer(DescriptorAsset(descriptor: try file.duplicate(), name: fileName))
+            try configurePlayer(file)
         } catch {
             showFailure(error)
         }
@@ -196,8 +201,15 @@ final class MediaPlayerViewController: TabContentViewController {
         updateControls()
     }
 
-    private func configurePlayer(_ media: DescriptorAsset) {
+    private func configurePlayer(_ source: DescriptorFile) throws {
         clearPlayer()
+        if !isVideo, source.byteCount <= PreviewLimits.fileByteCount,
+           FileFormat.isCoreAudio(head: try source.read(at: 0, count: 8), name: fileName)
+        {
+            loadCoreAudio(try DescriptorFile(descriptor: source.duplicate()))
+            return
+        }
+        let media = DescriptorAsset(descriptor: try source.duplicate(), name: fileName)
         let item = AVPlayerItem(asset: media.asset)
         let player = AVPlayer(playerItem: item)
         self.media = media
@@ -271,8 +283,55 @@ final class MediaPlayerViewController: TabContentViewController {
         updateControls()
     }
 
+    private func loadCoreAudio(_ source: DescriptorFile) {
+        music?.show(title: (fileName as NSString).deletingPathExtension, artist: nil, cover: nil)
+        audioLoad = Task { [weak self] in
+            do {
+                let bytes = try await Task.detached(priority: .userInitiated) {
+                    try source.readAll(limit: PreviewLimits.fileByteCount)
+                }.value
+                guard let self, !Task.isCancelled else { return }
+                let audio = try AVAudioPlayer(data: bytes, fileTypeHint: AVFileType.caf.rawValue)
+                audio.delegate = self
+                guard audio.prepareToPlay() else { showFailure(nil); return }
+                coreAudio = audio
+                nowPlaying = AudioNowPlayingSession(audio: audio, fileName: fileName) { [weak self] in
+                    self?.refreshAudio()
+                }
+                audioLoad = nil
+                if pendingStart != nil {
+                    pendingStart = nil
+                    startPlayback()
+                }
+                updateControls()
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.showFailure(error)
+            }
+        }
+    }
+
+    private func refreshAudio() {
+        audioTick?.cancel()
+        audioTick = nil
+        updateControls()
+        guard coreAudio?.isPlaying == true else { return }
+        audioTick = Task { [weak self] in
+            while !Task.isCancelled, self?.coreAudio?.isPlaying == true {
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+                self?.updateControls()
+            }
+        }
+    }
+
     private func clearPlayer() {
+        audioLoad?.cancel()
+        audioLoad = nil
         pause()
+        coreAudio?.delegate = nil
+        coreAudio = nil
+        audioTick?.cancel()
+        audioTick = nil
         pendingSeek = nil
         videoEnded = false
         fullscreenSeekCheck?.cancel()
@@ -294,7 +353,7 @@ final class MediaPlayerViewController: TabContentViewController {
     }
 
     private func startPlayback() {
-        guard let player, pendingStart == nil else { return }
+        guard pendingStart == nil, player != nil || coreAudio != nil || audioLoad != nil else { return }
         trackEndedWhileLoadingQueue = false
         if let duration, position >= duration {
             seek(to: 0)
@@ -302,13 +361,19 @@ final class MediaPlayerViewController: TabContentViewController {
         let token = UUID()
         pendingStart = token
         updateControls()
-        AudioSessionActivation.activate { [weak self, weak player] in
-            guard let self, let player, self.player === player, pendingStart == token else { return }
+        guard audioLoad == nil else { return }
+        AudioSessionActivation.activate { [weak self] in
+            guard let self, pendingStart == token else { return }
             pendingStart = nil
             if let video = fullscreen ?? videoController {
                 AudioNowPlayingSession.videoBeganPlayback(video)
             }
-            player.play()
+            if let coreAudio {
+                guard coreAudio.play() else { showFailure(nil); return }
+                nowPlaying?.playbackChanged()
+            } else {
+                player?.play()
+            }
             updateControls()
         }
     }
@@ -316,10 +381,14 @@ final class MediaPlayerViewController: TabContentViewController {
     private func pause() {
         pendingStart = nil
         player?.pause()
+        if let coreAudio {
+            coreAudio.pause()
+            nowPlaying?.playbackChanged()
+        }
     }
 
     private func togglePlayback() {
-        if pendingStart != nil || player?.timeControlStatus != .paused {
+        if isPlaying {
             pause()
             updateControls()
         } else {
@@ -327,23 +396,33 @@ final class MediaPlayerViewController: TabContentViewController {
         }
     }
 
+    private var isPlaying: Bool {
+        pendingStart != nil || coreAudio?.isPlaying == true || (player?.timeControlStatus ?? .paused) != .paused
+    }
+
     private var duration: Double? {
-        guard let value = player?.currentItem?.duration.seconds, value.isFinite, value > 0 else { return nil }
+        guard let value = coreAudio?.duration ?? player?.currentItem?.duration.seconds, value.isFinite, value > 0 else { return nil }
         return value
     }
 
     private var position: Double {
         if let pendingSeek { return pendingSeek.position }
         if videoEnded, let duration { return duration }
-        guard let value = player?.currentTime().seconds, value.isFinite else { return 0 }
+        guard let value = coreAudio?.currentTime ?? player?.currentTime().seconds, value.isFinite else { return 0 }
         return max(0, value)
     }
 
     private func seek(to seconds: Double) {
-        guard let player, let duration, seconds.isFinite else { return }
+        guard let duration, seconds.isFinite else { return }
         trackEndedWhileLoadingQueue = false
         videoEnded = false
         let target = min(max(seconds, 0), duration)
+        if let coreAudio {
+            coreAudio.currentTime = target
+            nowPlaying?.playbackChanged()
+            return
+        }
+        guard let player else { return }
         let id = UUID()
         pendingSeek = (id, target)
         updateControls()
@@ -357,7 +436,7 @@ final class MediaPlayerViewController: TabContentViewController {
     }
 
     private func updateControls() {
-        let playing = pendingStart != nil || (player?.timeControlStatus ?? .paused) != .paused
+        let playing = isPlaying
         let symbol = playing ? "pause.fill" : "play.fill"
         let label = playing ? String(localized: "Pause") : String(localized: "Play")
         music?.play.setPlaybackSymbol(symbol, label: label)
@@ -487,7 +566,7 @@ final class MediaPlayerViewController: TabContentViewController {
         trackTask?.task.cancel()
         let task = Task { [weak self] in
             do {
-                let (details, media) = try await FileSession.shared.perform(retryOnDisconnect: true) { link in
+                let (details, source) = try await FileSession.shared.perform(retryOnDisconnect: true) { link in
                     let details = try await link.details(of: path)
                     let file = try await DescriptorFile.open(path, link: link)
                     let head = try file.read(at: 0, count: FileFormat.detectionByteCount)
@@ -496,14 +575,14 @@ final class MediaPlayerViewController: TabContentViewController {
                     guard format == .audio else {
                         throw ViewerFailure.unsupportedContent(String(localized: "The file is damaged or its media tracks are unsupported."))
                     }
-                    return (details, DescriptorAsset(descriptor: try file.duplicate(), name: name))
+                    return (details, file)
                 }
                 try Task.checkCancellation()
                 guard let self else { return }
                 trackTask = nil
                 guard !automatically || nowPlaying?.ownsPlayback == true else { return }
                 trackPath = path
-                configurePlayer(media)
+                try configurePlayer(source)
                 container?.followMusic(details)
                 updateQueueControls()
                 startPlayback()
@@ -541,6 +620,24 @@ final class MediaPlayerViewController: TabContentViewController {
             music?.removeFromSuperview()
             view.addSubview(status)
             status.snp.makeConstraints { make in make.edges.equalTo(view.safeAreaLayoutGuide) }
+        }
+    }
+}
+
+extension MediaPlayerViewController: AVAudioPlayerDelegate {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, coreAudio === player else { return }
+            guard flag else { showFailure(nil); return }
+            nowPlaying?.playbackChanged()
+            reachedEnd()
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor [weak self] in
+            guard let self, coreAudio === player else { return }
+            showFailure(error)
         }
     }
 }

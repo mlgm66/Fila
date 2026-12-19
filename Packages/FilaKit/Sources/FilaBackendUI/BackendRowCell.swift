@@ -50,7 +50,7 @@
             }
             let text = UIStackView(arrangedSubviews: [nameLabel, detailLabel]).then {
                 $0.axis = .vertical
-                $0.spacing = 1
+                $0.spacing = 2
                 $0.alignment = .leading
             }
             let row = UIStackView(arrangedSubviews: [iconView, text]).then {
@@ -63,7 +63,8 @@
                 make.size.equalTo(FilaUI.IconSize.file)
             }
             row.snp.makeConstraints { make in
-                make.edges.equalTo(contentView.layoutMarginsGuide)
+                make.leading.trailing.equalTo(contentView.layoutMarginsGuide)
+                make.top.bottom.equalToSuperview().inset(FilaUI.Spacing.small)
             }
             separatorLayoutGuide.snp.makeConstraints { make in
                 make.leading.equalTo(nameLabel)

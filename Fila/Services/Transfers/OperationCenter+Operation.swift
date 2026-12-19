@@ -86,13 +86,14 @@ extension OperationCenter {
         var logSubject: String?
         var state: State
         /// Directories a finished operation should make reload.
-        let affected: [String]
+        var affected: [String]
         var affectedRecentPaths: [String] = []
         var control: Control?
         /// Set when the operation starts, kept only if it actually succeeded —
         /// there is nothing to put back after a failure or a cancellation.
         var undo: Undo?
         var feedback: Feedback = .automatic
+        var isDelivery = false
         /// Archive members an extraction left out, from its completion. The
         /// log names each one with its reason; the count is what is shown.
         var skippedItems: Int64 = 0
@@ -134,6 +135,13 @@ extension OperationCenter {
             guard case let .finished(failure) = state,
                   failure.code != .success, failure.code != .cancelled else { return nil }
             return failure
+        }
+
+        var shortSubtitle: String {
+            guard let arrow = subtitle.range(of: " → ") else { return subtitle }
+            let path = String(subtitle[arrow.upperBound...])
+            guard path.hasPrefix("/"), path != "/" else { return subtitle }
+            return String(subtitle[..<arrow.upperBound]) + (path as NSString).lastPathComponent
         }
 
         var isCancellable: Bool {

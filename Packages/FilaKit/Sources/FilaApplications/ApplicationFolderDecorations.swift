@@ -8,8 +8,11 @@ import Foundation
 /// metadata only; every operation keeps the directory's real name.
 public enum ApplicationFolderDecorations {
     static let dataRoot = "/var/mobile/Containers/Data/Application"
+    static let pluginKitRoot = "/var/mobile/Containers/Data/PluginKitPlugin"
     static let bundleRoot = ApplicationCatalog.bundleRoot
     static let groupRoot = "/var/mobile/Containers/Shared/AppGroup"
+
+    private static let containerRoots = [dataRoot, pluginKitRoot, bundleRoot, groupRoot]
 
     /// Whether a listing can carry any decoration at all: a container root,
     /// or a folder with an app bundle in it. A string comparison and a walk
@@ -17,7 +20,7 @@ public enum ApplicationFolderDecorations {
     /// which is the point: nearly every folder answers no, and the answer
     /// needs no LaunchServices call.
     static func decorates(_ directory: String, entries: [(name: String, isDirectory: Bool)]) -> Bool {
-        [dataRoot, bundleRoot, groupRoot].contains(displayPath(directory))
+        containerRoots.contains(displayPath(directory))
             || entries.contains(where: {
                 // A suffix test, not a `URL` per entry: this runs over every
                 // name of every listing, and nearly all of them answer no.
@@ -48,7 +51,8 @@ public enum ApplicationFolderDecorations {
         // every container says whose it is in its own metadata plist, so the
         // rest are named from that — by the installed app's name where the
         // identifier is an app's, else by the identifier itself.
-        guard [dataRoot, groupRoot, bundleRoot].contains(root) else { return result }
+        guard containerRoots.contains(root) else { return result }
+        let usesIdentifierAsTitle = root == groupRoot || root == pluginKitRoot
         let byIdentifier = Dictionary(apps.map { ($0.bundleIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
         for entry in entries where entry.isDirectory && result[entry.name] == nil {
             guard !Task.isCancelled else { return result }
@@ -56,9 +60,9 @@ public enum ApplicationFolderDecorations {
             else { continue }
             let owner = byIdentifier[identifier]
             result[entry.name] = FolderDecoration(
-                name: owner?.name ?? (root == groupRoot ? identifier : InstalledApp.name(identifier: identifier)),
-                detail: owner == nil && root != groupRoot ? identifier : nil,
-                applicationIdentifier: owner?.bundleIdentifier ?? (root == groupRoot ? nil : identifier),
+                name: owner?.name ?? (usesIdentifierAsTitle ? identifier : InstalledApp.name(identifier: identifier)),
+                detail: owner == nil && !usesIdentifierAsTitle ? identifier : nil,
+                applicationIdentifier: owner?.bundleIdentifier ?? (usesIdentifierAsTitle ? nil : identifier),
             )
         }
         return result

@@ -48,6 +48,10 @@
             fila_xpc_type_double()
         }
 
+        public static var typeInt64: xpc_type_t {
+            fila_xpc_type_int64()
+        }
+
         public static var typeUInt64: xpc_type_t {
             fila_xpc_type_uint64()
         }

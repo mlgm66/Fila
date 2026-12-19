@@ -58,6 +58,8 @@ def main():
         if path.name == ".jbroot" or (path.is_symlink() and (not path.exists() or not path.resolve().is_relative_to(app))):
             raise ValueError(f"installed-device artifact or invalid bundle symlink: {path}")
     info = plistlib.loads((app / "Info.plist").read_bytes())
+    if kind == "deb" and info.get("SBAppUsesLocalNotifications") is not True:
+        raise ValueError("DEB app requires SBAppUsesLocalNotifications = true")
     wanted = {
         "CFBundleIdentifier": "com.mlgm.fila", "CFBundleExecutable": "Fila",
         "CFBundleShortVersionString": version,

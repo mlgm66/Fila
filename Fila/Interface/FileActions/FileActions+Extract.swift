@@ -77,8 +77,7 @@ extension FileActions {
                         extract(archive, members: members, into: destination, password: password, keepingAlive: owner)
                     }
                 }
-                let cover = jobCover()
-                let identifier = try await center.startJob(
+                _ = try await center.startJob(
                     // Options are not optional for an archive job — the helper
                     // refuses one without them. Nil members is every member.
                     JobRequest(
@@ -95,21 +94,18 @@ extension FileActions {
                     feedback: .successOnly,
                 ) { [self] outcome in
                     Self.extracting.remove(extraction)
-                    cover.settle { [self] in
-                        switch outcome.code {
-                        case .success, .cancelled: break
-                        case .wrongPassword:
-                            promptArchivePassword { [self] password in
-                                extract(
-                                    archive, members: members, into: destination, password: password,
-                                    keepingAlive: owner,
-                                )
-                            }
-                        default: report(outcome)
+                    switch outcome.code {
+                    case .success, .cancelled: break
+                    case .wrongPassword:
+                        promptArchivePassword { [self] password in
+                            extract(
+                                archive, members: members, into: destination, password: password,
+                                keepingAlive: owner,
+                            )
                         }
+                    default: report(outcome)
                     }
                 }
-                cover.show(job: identifier, in: center)
             } catch {
                 Self.extracting.remove(extraction)
                 report(error)
@@ -118,7 +114,6 @@ extension FileActions {
     }
 
     func promptArchivePassword(_ handler: @escaping (String) -> Void) {
-        guard let presenter = activePresenter else { return }
         let alert = AlertInputViewController(
             title: String.LocalizationValue("Enter Password"),
             message: String.LocalizationValue("This archive is encrypted. Enter its password to extract."),
@@ -130,7 +125,12 @@ extension FileActions {
             handler(password)
         }.withFilledAlertButtons()
         Self.concealEntry(in: alert)
-        presenter.present(alert, animated: true)
+        if let presenter = activePresenter, presenter.viewIfLoaded?.window != nil,
+           presenter.presentedViewController == nil, presenter.transitionCoordinator == nil {
+            presenter.present(alert, animated: true)
+        } else {
+            TopPresenter.whenReady { $0.present(alert, animated: true) }
+        }
     }
 
     /// The input card has no secure mode, so its one field is found and made

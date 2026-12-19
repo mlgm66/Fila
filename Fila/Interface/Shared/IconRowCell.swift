@@ -128,7 +128,7 @@ class IconRowCell: UICollectionViewListCell {
 
         let textStack = UIStackView(arrangedSubviews: [nameLabel, detailLabel]).then {
             $0.axis = .vertical
-            $0.spacing = 1
+            $0.spacing = 2
             $0.alignment = .leading
         }
 
@@ -164,7 +164,7 @@ class IconRowCell: UICollectionViewListCell {
             make.trailing.bottom.equalTo(iconView)
         }
         rowStack.snp.makeConstraints { make in
-            make.top.bottom.equalTo(contentView.layoutMarginsGuide)
+            make.top.bottom.equalToSuperview().inset(FilaUI.Spacing.small)
             contentLeading = make.leading.equalTo(contentView.layoutMarginsGuide).constraint
             contentTrailing = make.trailing.equalTo(contentView.layoutMarginsGuide).constraint
         }

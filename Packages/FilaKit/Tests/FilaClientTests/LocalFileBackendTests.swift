@@ -309,6 +309,10 @@ private final class RecordingAccess: LocalFileAccess, @unchecked Sendable {
         try await inner.startJob(job)
     }
 
+    func lookupJob(_: UUID) async throws -> (LocalJobID, JobSnapshot) {
+        throw FilaFailure(errno: ENOTSUP)
+    }
+
     func cancelJob(_ identifier: LocalJobID) async throws {
         try await inner.cancelJob(identifier)
     }

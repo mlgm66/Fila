@@ -148,7 +148,7 @@ enum FileDelivery {
                     var item = request
                     item.sources = [source]
                     do {
-                        let result = try await nativeItem(item, center: center, identity: identity, choose: choose)
+                        let result = try await nativeItem(item, center: center, identity: identity, partOfBatch: true, choose: choose)
                         backups += result.recoveryPaths
                     } catch var failure as FilaFailure {
                         failure.recoveryPaths = backups + failure.recoveryPaths
@@ -182,12 +182,12 @@ enum FileDelivery {
     }
 
     private static func nativeItem(
-        _ request: JobRequest, center: OperationCenter, identity: UUID, choose: (Conflict) async -> ConflictChoice?,
+        _ request: JobRequest, center: OperationCenter, identity: UUID, partOfBatch: Bool = false, choose: (Conflict) async -> ConflictChoice?,
     ) async throws -> FilaFailure {
         let session = FileSession.shared
         let hello = await session.ready()
         guard hello.protocolVersion >= FilaProtocol.version else { throw FilaFailure(errno: ENOTSUP) }
-        let outcome = try await center.awaitDeliveryJob(request, operation: identity)
+        let outcome = try await center.awaitDeliveryJob(request, operation: identity, partOfBatch: partOfBatch)
         guard outcome.code != .success else { return outcome }
         guard isNativeConflict(outcome, kind: request.kind, singleItem: true),
               let target = outcome.path, let source = request.sources.first else { throw outcome }
@@ -210,14 +210,14 @@ enum FileDelivery {
             if conflict.bothFolders { resolved.folderConflict = .replace }
             else { resolved.overwrite = true }
         }
-        let result = try await center.awaitDeliveryJob(resolved, operation: identity)
+        let result = try await center.awaitDeliveryJob(resolved, operation: identity, partOfBatch: partOfBatch)
         guard result.code != .success else { return result }
         if choice == .merge, result.reason == .differentItemKinds, let path = result.path {
             let nested = Conflict(name: conflict.name, directory: conflict.directory, nestedMismatch: FilaPath.name(of: path))
             guard await choose(nested) == .rename else { throw FilaFailure(code: .cancelled) }
             resolved.folderConflict = nil
             resolved.keepBoth = true
-            let renamed = try await center.awaitDeliveryJob(resolved, operation: identity)
+            let renamed = try await center.awaitDeliveryJob(resolved, operation: identity, partOfBatch: partOfBatch)
             guard renamed.code == .success else { throw renamed }
             return renamed
         }
@@ -286,7 +286,7 @@ enum FileDelivery {
             return "“\(directory)” already contains “\(name)”. Replacing it cannot be undone."
         }
 
-        static func canPresent(from presenter: UIViewController?) -> Bool {
+        @MainActor static func canPresent(from presenter: UIViewController?) -> Bool {
             guard let presenter, let window = presenter.viewIfLoaded?.window,
                   window.windowScene?.activationState == .foregroundActive,
                   presenter.transitionCoordinator == nil else { return false }
@@ -301,7 +301,7 @@ enum FileDelivery {
             return true
         }
 
-        func ask(
+        @MainActor func ask(
             from presenter: UIViewController?, madeAlert: (AlertViewController) -> Void,
         ) async -> ConflictChoice? {
             guard let presenter, Self.canPresent(from: presenter) else { return nil }

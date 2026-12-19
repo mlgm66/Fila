@@ -284,6 +284,10 @@ public final class LocalFileService: LocalFileAccess, @unchecked Sendable {
         }
     }
 
+    public func lookupJob(_: UUID) async throws -> (LocalJobID, JobSnapshot) {
+        throw FilaFailure(errno: ENOTSUP)
+    }
+
     public func cancelJob(_ identifier: LocalJobID) async throws {
         guard identifier.generation == 0 else { return }
         try await run("cancelJob \(identifier.number)") { self.jobs[identifier.number]?.cancel() }

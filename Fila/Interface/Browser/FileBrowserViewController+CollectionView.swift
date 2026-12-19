@@ -32,11 +32,16 @@ extension FileBrowserViewController: UICollectionViewDelegate {
     }
 
     func collectionView(
-        _: UICollectionView,
+        _ collectionView: UICollectionView,
         contextMenuConfigurationForItemAt indexPath: IndexPath,
         point _: CGPoint,
     ) -> UIContextMenuConfiguration? {
         guard let node = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        if isEditing, collectionView.indexPathsForSelectedItems?.contains(indexPath) == true {
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                self?.selectionContextMenu()
+            }
+        }
         let path = path(of: node)
         let decoration = node.kind == .directory ? appFolders[node.name] : nil
         // Named, so the dismissal can tell whether its row is being deleted.

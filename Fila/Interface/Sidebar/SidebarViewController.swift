@@ -1024,6 +1024,40 @@ final class SidebarViewController: UIViewController {
 }
 
 extension SidebarViewController: UICollectionViewDelegate {
+    func collectionView(
+        _: UICollectionView, contextMenuConfigurationForItemAt indexPath: IndexPath, point _: CGPoint,
+    ) -> UIContextMenuConfiguration? {
+        guard !managing, managementTransition == nil, case let .favorite(id)? = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            guard let self, !managing, session.personalFavorites.contains(id) else { return nil }
+            var navigation: [UIMenuElement] = []
+            let alias: String?
+            switch id {
+            case let .local(path):
+                alias = session.local.favoriteAlias(path)
+                navigation.append(UIAction(title: String(localized: "Open in New Tab"), image: UIImage(systemName: "plus.square.on.square")) { [weak self] _ in
+                    guard let self else { return }
+                    shell?.openInNewTab(session.favoritePath(id))
+                })
+            case let .files(key):
+                alias = session.local.filesFavorite(key)?.alias
+            }
+            var editing = [UIAction(title: String(localized: "Rename Favorite"), image: UIImage(systemName: "pencil")) { [weak self] _ in
+                self?.renameFavorite(id)
+            }]
+            if alias != nil {
+                editing.append(UIAction(title: String(localized: "Reset Name"), image: UIImage(systemName: "arrow.uturn.backward")) { [weak self] _ in
+                    guard let self, session.setFavoriteAlias("", for: id) else { return }
+                    rebuild()
+                })
+            }
+            let remove = UIAction(title: String(localized: "Remove"), image: UIImage(systemName: "star.slash"), attributes: .destructive) { [weak self] _ in
+                self?.remove(.favorite(id))
+            }
+            return UIMenu(title: favoriteName(for: id), children: FilaMenu.groups(navigation, editing, [remove]))
+        }
+    }
+
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         guard managementTransition == nil else {
             collectionView.deselectItem(at: indexPath, animated: false)

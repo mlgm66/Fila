@@ -25,9 +25,6 @@ import XPC
 final class DaemonServer: @unchecked Sendable {
     private static let idleExitDelay: DispatchTimeInterval = .seconds(3)
 
-    /// One connection's state. Listings and jobs belong to the peer that asked
-    /// for them: when it goes away, its directory handles close and its jobs
-    /// stop.
     private final class Peer {
         let connection: xpc_connection_t
         /// How `peers` is keyed, so a job's completion can find its way back
@@ -91,6 +88,8 @@ final class DaemonServer: @unchecked Sendable {
     private var terminationSources: [DispatchSourceSignal] = []
     private var peers = [ObjectIdentifier: Peer]()
     private var idleGeneration: UInt64 = 0
+    private var persistentJobs: [UUID: PersistentJob] = [:]
+    private let jobStore = DaemonJobStore()
     private var nextJobIdentifier: UInt64 = 1
     private var nextTerminalIdentifier: UInt64 = 1
     private var runningJobCount = 0
@@ -341,10 +340,34 @@ final class DaemonServer: @unchecked Sendable {
             guard let request = JobRequest(decoding: message) else {
                 throw FilaFailure(code: .invalidRequest)
             }
+            if let taskID = request.taskID {
+                guard persistentJobs[taskID] == nil, !jobStore.load().contains(where: { $0.taskID == taskID }) else {
+                    throw FilaFailure(errno: EEXIST)
+                }
+            }
             xpc_dictionary_set_uint64(reply, FilaWireKey.jobIdentifier, startJob(request, peer: peer))
 
         case .cancelJob:
-            peer.jobs[xpc_dictionary_get_uint64(message, FilaWireKey.jobIdentifier)]?.cancel()
+            let number = xpc_dictionary_get_uint64(message, FilaWireKey.jobIdentifier)
+            if let work = peer.jobs[number] {
+                work.cancel()
+            } else if let work = persistentJobs.values.first(where: { $0.identifier == number && $0.isAttached(peer.key) }) {
+                work.job.cancel()
+            }
+
+        case .lookupJob:
+            guard let raw = xpc_dictionary_get_string(message, FilaWireKey.taskID),
+                  let taskID = UUID(uuidString: String(cString: raw)) else { throw FilaFailure(code: .invalidRequest) }
+            let snapshot: JobSnapshot
+            if let work = persistentJobs[taskID] {
+                work.attach(key: peer.key, connection: peer.connection)
+                snapshot = work.snapshot()
+            } else if let receipt = jobStore.load().first(where: { $0.taskID == taskID }) {
+                snapshot = receipt
+            } else {
+                throw FilaFailure(errno: ENOENT)
+            }
+            xpc_dictionary_set_value(reply, FilaWireKey.snapshot, snapshot.encoded())
 
         case .fetchLog:
             // The level travels with the poll rather than in an operation of
@@ -484,7 +507,13 @@ final class DaemonServer: @unchecked Sendable {
         nextJobIdentifier &+= 1
 
         let job = FileJob(request: request, operations: operations)
-        peer.jobs[identifier] = job
+        let persistent = request.taskID.map { PersistentJob(identifier: identifier, taskID: $0, request: request, job: job) }
+        if let persistent {
+            persistentJobs[persistent.taskID] = persistent
+            persistent.attach(key: peer.key, connection: peer.connection)
+        } else {
+            peer.jobs[identifier] = job
+        }
         runningJobCount += 1
         FilaLog.info(
             "job \(identifier) \(request.kind) \(request.sources.count) source(s)"
@@ -498,7 +527,7 @@ final class DaemonServer: @unchecked Sendable {
         // that started it may be gone by the time it ends. Paced, because a
         // peer that stopped reading — an app iOS suspended — would otherwise
         // have every one of them held in this process's 6 MB.
-        let events = XPCEventPacer(connection: peer.connection)
+        let events = persistent == nil ? XPCEventPacer(connection: peer.connection) : nil
         let key = peer.key
         let queue: DispatchQueue = switch request.kind {
         case .search: searchQueue
@@ -509,14 +538,15 @@ final class DaemonServer: @unchecked Sendable {
             let outcome = job.run { progress in
                 // Superseded rather than queued while the last one is still
                 // on its way: only the newest progress is worth delivering.
-                events.sendLatest(JobEvent.progress(progress).encoded(jobIdentifier: identifier))
+                persistent?.report(progress)
+                events?.sendLatest(JobEvent.progress(progress).encoded(jobIdentifier: identifier))
             } matches: { batch in
                 // A search's answers, on their own message: `jobEvent` says how
                 // far along the job is, this says what it found. Both are
                 // unsolicited and both are capped — a batch is at most
                 // `FilaProtocol.searchBatchMatchCount` matches — and a batch
                 // cannot be dropped, so the walk waits for the last one to go.
-                events.sendInOrder(batch.encoded(jobIdentifier: identifier)) { job.isCancelled }
+                events?.sendInOrder(batch.encoded(jobIdentifier: identifier)) { job.isCancelled }
             } note: { line in
                 // What the helper left out and why. The only record of it.
                 FilaLog.warning("job \(identifier) \(line)")
@@ -528,8 +558,19 @@ final class DaemonServer: @unchecked Sendable {
                 FilaLog.level(for: outcome.code),
                 Self.describe("job \(identifier)", path: outcome.path ?? "-", failure: outcome),
             )
-            events.finish(JobEvent.completed(outcome, skipped: job.skippedItems).encoded(jobIdentifier: identifier))
-            self?.controlQueue.async { self?.jobFinished(identifier, key: key) }
+            let skipped = job.skippedItems
+            events?.finish(JobEvent.completed(outcome, skipped: skipped).encoded(jobIdentifier: identifier))
+            guard let self else { return }
+            controlQueue.async { [self] in
+                if let persistent {
+                    var receipt = persistent.snapshot()
+                    receipt.status = .completed(outcome, skipped: skipped)
+                    self.jobStore.record(receipt)
+                    self.persistentJobs[persistent.taskID] = nil
+                    persistent.complete(outcome, skipped: skipped)
+                }
+                self.jobFinished(identifier, key: key)
+            }
         }
         return identifier
     }
@@ -549,6 +590,7 @@ final class DaemonServer: @unchecked Sendable {
         self.listener = nil
         xpc_connection_cancel(listener)
         FilaLog.info("filad stopping; cancelling owned work")
+        for work in persistentJobs.values { work.job.cancel() }
         for peer in Array(peers.values) {
             xpc_connection_cancel(peer.connection)
             peerInvalidated(peer.key)
@@ -563,9 +605,7 @@ final class DaemonServer: @unchecked Sendable {
         guard let peer = peers.removeValue(forKey: key) else { return }
         FilaLog.info("peer gone, \(peer.jobs.count) job(s) cancelled")
         peer.listings.closeAll()
-        // A peer that has gone cannot read progress and cannot be asked what to
-        // do about a collision, so its jobs stop rather than run on as root
-        // with nobody watching.
+        for work in persistentJobs.values { work.detach(key: key) }
         for job in peer.jobs.values {
             job.cancel()
         }

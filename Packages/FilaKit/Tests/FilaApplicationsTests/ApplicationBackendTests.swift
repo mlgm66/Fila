@@ -131,6 +131,21 @@ struct ApplicationBackendTests {
         #expect(named[container]?.applicationIdentifier == "com.example.later")
     }
 
+    @Test
+    func pluginContainerDisplaysIdentifier() async throws {
+        let container = UUID().uuidString
+        let plugin = "com.example.app.extension"
+        let plist = try PropertyListSerialization.data(
+            fromPropertyList: ["MCMMetadataIdentifier": plugin], format: .binary, options: 0,
+        )
+        let result = await ApplicationFolderDecorations.load(
+            in: "/private/var/mobile/Containers/Data/PluginKitPlugin", entries: [(container, true)], apps: [],
+        ) { _ in plist }
+        #expect(result[container]?.name == plugin)
+        #expect(result[container]?.detail == nil)
+        #expect(result[container]?.applicationIdentifier == nil)
+    }
+
     @Test(arguments: [ENOENT, ENOTDIR, EACCES, EPERM])
     func `A container whose metadata cannot exist or be opened is read once`(code: Int32) async {
         // The cache is process-wide: a name no other test lists.

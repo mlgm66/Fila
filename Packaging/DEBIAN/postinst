@@ -41,6 +41,11 @@ for directory in /var/mobile /var/mobile/Documents "$app_data"; do
     }
 done
 
+if [ "${1:-}" = configure ] && [ -n "${2:-}" ]; then
+    cache="$(find_tool uicache)" || exit 1
+    "$cache" -p "@PREFIX@/Applications/Fila.app" || exit 1
+fi
+
 # The daemon id is named once, alone on its line. A rename that swallows the
 # space before a redirect turns `system/<id> 2>/dev/null` into
 # `system/<id>2>/dev/null`: still valid sh, so `sh -n` passes, but launchctl is

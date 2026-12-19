@@ -30,6 +30,13 @@ public enum FilaJobKind: UInt64, Sendable, Codable {
     /// Put a trashed item back at its recorded origin, without replacing anything.
     case restore = 7
 
+    public var persistsAcrossDisconnect: Bool {
+        switch self {
+        case .copy, .move, .compress, .extract: true
+        case .delete, .search, .restore: false
+        }
+    }
+
     public var isArchive: Bool {
         self == .compress || self == .extract
     }
@@ -51,6 +58,7 @@ public struct JobRequest: Sendable, Hashable, Codable {
     /// `.delete` only: move into the backend's trash instead of unlinking.
     /// The daemon owns where the trash is; the client only says whether it
     /// wants one.
+    public var taskID: UUID?
     public var useTrash: Bool
     /// Identifies a trash batch across copies. Restore may require this identity.
     public var trashID: UUID?
@@ -76,6 +84,7 @@ public struct JobRequest: Sendable, Hashable, Codable {
         kind: FilaJobKind,
         sources: [String],
         destination: String? = nil,
+        taskID: UUID? = nil,
         useTrash: Bool = false,
         trashID: UUID? = nil,
         overwrite: Bool = false,
@@ -88,6 +97,7 @@ public struct JobRequest: Sendable, Hashable, Codable {
         self.kind = kind
         self.sources = sources
         self.destination = destination
+        self.taskID = taskID
         self.useTrash = useTrash
         self.trashID = trashID
         self.overwrite = overwrite
@@ -158,5 +168,35 @@ public struct JobProgress: Sendable, Hashable, Codable {
         }
         guard itemsTotal > 0 else { return nil }
         return min(1, Double(itemsDone) / Double(itemsTotal))
+    }
+}
+
+public enum JobStatus: Sendable, Hashable, Codable {
+    case running(JobProgress?)
+    case completed(FilaFailure, skipped: Int64)
+}
+
+public struct JobSnapshot: Sendable, Hashable, Codable {
+    public var identifier: UInt64
+    public var taskID: UUID
+    public var kind: FilaJobKind
+    public var sources: [String]
+    public var destination: String?
+    public var status: JobStatus
+
+    public init(
+        identifier: UInt64,
+        taskID: UUID,
+        kind: FilaJobKind,
+        sources: [String],
+        destination: String? = nil,
+        status: JobStatus,
+    ) {
+        self.identifier = identifier
+        self.taskID = taskID
+        self.kind = kind
+        self.sources = sources
+        self.destination = destination
+        self.status = status
     }
 }

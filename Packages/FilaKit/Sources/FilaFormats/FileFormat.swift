@@ -78,6 +78,10 @@ public enum FileFormat: String, Sendable, Hashable, CaseIterable {
     /// misses the longest signature.
     public static let detectionByteCount = 512
 
+    public static func isCoreAudio(head: Data, name: String) -> Bool {
+        extensionOf(name) == "caf" || hasCAFHeader(head)
+    }
+
     public static func hasCAFHeader(_ head: Data) -> Bool {
         head.count >= 8 && head.starts(with: "caff\0\u{1}".utf8)
     }

@@ -6,7 +6,7 @@ import Foundation
 /// also the whole trust boundary: everything the app can ask for is one of the
 /// operations below, and `PeerAuthenticator` decides whether it may ask at all.
 public enum FilaProtocol {
-    public static let version: UInt64 = 4
+    public static let version: UInt64 = 5
     public static let serviceName = "wiki.qaq.fila.service"
     public static let clientEntitlement = "wiki.qaq.fila.client"
 
@@ -206,6 +206,7 @@ public enum FilaOperation: UInt64, Sendable, CaseIterable {
     case removeNode = 21
 
     case replaceItemWithBackup = 22
+    case lookupJob = 23
 }
 
 public extension FilaOperation {
@@ -225,6 +226,7 @@ public extension FilaOperation {
         case .cancelJob: "cancelJob"
         case .goodbye: "goodbye"
         case .replaceItem: "replace"
+        case .lookupJob: "lookupJob"
         case .replaceItemWithBackup: "replaceWithBackup"
         case .volumeInfo: "volume"
         case .readExtendedAttribute: "getxattr"
@@ -362,6 +364,8 @@ public enum FilaWireKey {
     public static let openFlags = "oflag"
     public static let mode = "mode"
     public static let jobKind = "job"
+    public static let snapshot = "jobSnapshot"
+    public static let taskID = "tid"
     public static let jobIdentifier = "jobid"
     public static let jobPhase = "phase"
     public static let committing = "committing"

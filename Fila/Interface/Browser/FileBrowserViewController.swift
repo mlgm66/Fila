@@ -1018,13 +1018,42 @@ final class FileBrowserViewController: BackendListViewController<FileNode> {
     private func makeSelectionMenu() -> UIMenu {
         UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
             guard let self, isEditing, !isTrash else { return done([]) }
-            let nodes = selectedNodes()
-            let paths = nodes.map(path(of:))
-            let actions = FileActions(presenter: self, directory: directory)
-            let folders = Set(nodes.filter { $0.kind == .directory }.map(self.path(of:)))
-            let canTag = nodes.allSatisfy { FileTagStore.shared.supports(self.path(of: $0), kind: $0.kind) }
-            done(actions.selectionMenuElements(paths: paths, folders: folders, canShare: nodes.allSatisfy(\.isShareable), canTag: canTag))
+            done(selectionExtras(selectedNodes()))
         }])
+    }
+
+    private func selectionExtras(_ nodes: [FileNode]) -> [UIMenuElement] {
+        guard !nodes.isEmpty else { return [] }
+        let folders = Set(nodes.filter { $0.kind == .directory }.map(path(of:)))
+        let canTag = nodes.allSatisfy { FileTagStore.shared.supports(path(of: $0), kind: $0.kind) }
+        return FileActions(presenter: self, directory: directory).selectionMenuElements(
+            paths: nodes.map(path(of:)), folders: folders, canShare: nodes.allSatisfy(\.isShareable), canTag: canTag,
+        )
+    }
+
+    func selectionContextMenu() -> UIMenu? {
+        let nodes = selectedNodes()
+        guard isEditing, !nodes.isEmpty else { return nil }
+        let paths = nodes.map(path(of:))
+        let title = String(localized: "\(paths.count) items")
+        let permanent = isTrash
+        let remove = UIAction(
+            title: permanent ? String(localized: "Delete Permanently") : deleteTitle,
+            image: UIImage(systemName: "trash"), attributes: .destructive,
+        ) { [weak self] _ in self?.delete(paths, permanently: permanent) }
+        if permanent {
+            let restore = UIAction(title: String(localized: "Put Back"), image: UIImage(systemName: "arrow.uturn.backward")) { [weak self] _ in
+                self?.putBack(paths)
+            }
+            return UIMenu(title: title, children: FilaMenu.groups([restore], [remove]))
+        }
+        let copy = UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
+            self?.takeSelection(cut: false)
+        }
+        let move = UIAction(title: String(localized: "Move"), image: UIImage(systemName: "scissors")) { [weak self] _ in
+            self?.takeSelection(cut: true)
+        }
+        return UIMenu(title: title, children: FilaMenu.groups([copy, move], selectionExtras(nodes), [remove]))
     }
 
     /// The trailing bar item groups creation, display preferences, and navigation.

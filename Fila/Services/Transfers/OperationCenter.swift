@@ -45,6 +45,16 @@ final class OperationCenter: ObservableObject {
     unowned let session: FileSession
 
     private let jobs = JobTracker()
+    private struct Breadcrumb: Codable {
+        let id: UUID
+        let kind: String
+        let title: String
+        let subtitle: String
+        let taskID: UUID?
+    }
+
+    private var daemonTasks: [UUID: Breadcrumb] = [:]
+    private var backgroundTime: UIBackgroundTaskIdentifier = .invalid
     private var deliveryJobs: [UUID: LocalJobID] = [:]
 
     private final class PendingConflict {
@@ -68,7 +78,7 @@ final class OperationCenter: ObservableObject {
 
     init(session: FileSession) {
         self.session = session
-        seedInterrupted()
+        restoreOperations()
         Task { [weak self] in
             for await update in session.link.jobEvents {
                 self?.jobs.receive(update)
@@ -148,8 +158,10 @@ final class OperationCenter: ObservableObject {
         feedback: Feedback = .automatic,
         whenFinished: ((FilaFailure) -> Void)? = nil,
     ) async throws -> LocalJobID {
-        try await startTrackedJob(request) { identifier in
+        let identity = UUID()
+        return try await startTrackedJob(request, identity: identity, persistent: feedback != .silent) { identifier in
             let operation = Operation(
+                id: identity,
                 kind: kind,
                 title: title,
                 subtitle: subtitle,
@@ -199,11 +211,39 @@ final class OperationCenter: ObservableObject {
 
     @discardableResult
     private func startTrackedJob(
-        _ request: JobRequest, register: (LocalJobID) -> JobTracker.Handler,
+        _ request: JobRequest, identity: UUID, persistent: Bool, register: (LocalJobID) -> JobTracker.Handler,
     ) async throws -> LocalJobID {
-        try await jobs.start({
-            try await session.perform { try await $0.startJob(request) }
-        }, register: register)
+        let hello = await session.ready()
+        guard persistent, hello.isPrivileged, request.kind.persistsAcrossDisconnect else {
+            return try await jobs.start({ try await session.perform { try await $0.startJob(request) } }, register: register)
+        }
+        let kind: Kind
+        switch request.kind {
+        case .copy: kind = .copy
+        case .move: kind = .move
+        case .compress: kind = .compress
+        case .extract: kind = .extract
+        default: throw FilaFailure(code: .invalidRequest)
+        }
+        let taskID = UUID()
+        var submitted = request
+        submitted.taskID = taskID
+        daemonTasks[identity] = Breadcrumb(
+            id: identity, kind: kind.rawValue, title: kind.runningTitle,
+            subtitle: Self.describe(request.sources, destination: request.destination), taskID: taskID,
+        )
+        writeBreadcrumb()
+        do {
+            return try await jobs.start({
+                try await session.perform { try await $0.startJob(submitted) }
+            }, recover: { [self] in
+                try await lookup(taskID, kind: kind)
+            }, onDisconnect: disconnectHandler(identity), register: register)
+        } catch {
+            daemonTasks[identity] = nil
+            writeBreadcrumb()
+            throw error
+        }
     }
 
     /// Starts a job, waits for it, and hands back the daemon's own verdict.
@@ -332,6 +372,7 @@ final class OperationCenter: ObservableObject {
         undo: Undo? = nil,
         feedback: Feedback = .automatic,
         whenFinished: ((FilaFailure) -> Void)? = nil,
+        isDelivery: Bool = false,
         success: @escaping () -> FilaFailure = { FilaFailure(code: .success) },
         _ body: @escaping (@escaping (JobProgress) -> Void) async throws -> Void,
     ) -> UUID {
@@ -349,6 +390,7 @@ final class OperationCenter: ObservableObject {
             control: nil,
             undo: undo,
             feedback: feedback,
+            isDelivery: isDelivery,
             whenFinished: whenFinished,
         )
         append(operation)
@@ -388,14 +430,14 @@ final class OperationCenter: ObservableObject {
                     if failure.code == .success { continuation.resume(returning: failure) }
                     else { continuation.resume(throwing: failure) }
                 },
-                success: { published },
+                isDelivery: true, success: { published },
             ) { _ in
                 published = try await body(identity)
             }
         }
     }
 
-    func awaitDeliveryJob(_ request: JobRequest, operation identity: UUID) async throws -> FilaFailure {
+    func awaitDeliveryJob(_ request: JobRequest, operation identity: UUID, partOfBatch: Bool = false) async throws -> FilaFailure {
         try Task.checkCancellation()
         if let index = operations.firstIndex(where: { $0.id == identity }), operations[index].progress?.isCommitting == true {
             operations[index].state = .running(nil)
@@ -406,13 +448,15 @@ final class OperationCenter: ObservableObject {
                 Task { [self] in
                     do {
                         guard !deliveryIsCancelled(identity) else { throw CancellationError() }
-                        try await startTrackedJob(request) { identifier in
+                        try await startTrackedJob(request, identity: identity, persistent: !partOfBatch) { identifier in
                             deliveryJobs[identity] = identifier
                             return { [weak self] event in
                                 switch event {
                                 case let .progress(progress):
                                     self?.report(identity, progress: progress)
                                 case let .completed(failure, _):
+                                    self?.daemonTasks[identity] = nil
+                                    self?.writeBreadcrumb()
                                     self?.deliveryJobs[identity] = nil
                                     if failure.systemError == ECONNRESET {
                                         continuation.resume(throwing: failure)
@@ -610,6 +654,7 @@ final class OperationCenter: ObservableObject {
     private func finish(_ identity: UUID, _ failure: FilaFailure, skipped: Int64 = 0) {
         guard let index = operations.firstIndex(where: { $0.id == identity }),
               operations[index].isRunning else { return }
+        let taskID = daemonTasks.removeValue(forKey: identity)?.taskID
         minimizedOperations.remove(identity)
         operations[index].state = .finished(failure)
         operations[index].skippedItems = skipped
@@ -646,6 +691,7 @@ final class OperationCenter: ObservableObject {
             object: finished.affected,
             userInfo: ["kind": finished.kind.rawValue],
         )
+        TaskNotifications.shared.notifyCompletion(of: finished, taskID: taskID)
         announce(finished)
         changed()
         writeBreadcrumb()
@@ -712,6 +758,14 @@ final class OperationCenter: ObservableObject {
     }
 
     private func changed() {
+        let active = operations.contains { $0.isRunning && $0.kind.canReopen }
+        if active, backgroundTime == .invalid {
+            backgroundTime = UIApplication.shared.beginBackgroundTask(withName: "com.mlgm.fila.tasks") { [weak self] in
+                self?.endBackgroundTime()
+            }
+        } else if !active {
+            endBackgroundTime()
+        }
         NotificationCenter.default.post(name: .filaOperationsChanged, object: nil)
     }
 
@@ -754,54 +808,129 @@ final class OperationCenter: ObservableObject {
         Toast.show(operation.kind.completionTitle)
     }
 
-    // MARK: - Dying with the app
+    private func endBackgroundTime() {
+        guard backgroundTime != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTime)
+        backgroundTime = .invalid
+    }
 
-    /// `filad` runs a job for the connection that asked for it, and cancels
-    /// every one of a peer's jobs when the peer goes away. So a copy does not
-    /// survive the app being killed: it stops, half done, with nothing left to
-    /// report it.
-    ///
-    /// No code runs at kill time, so the list of what was in flight is written
-    /// whenever it changes and read back on the next launch. It is a
-    /// breadcrumb, not a queue — nothing here can resume anything, and saying
-    /// it stopped is the whole point.
+    var hasDaemonTasks: Bool { !daemonTasks.isEmpty }
+
     private func writeBreadcrumb() {
-        let inFlight = operations
-            .filter { $0.isRunning && !$0.kind.isInstant }
-            .map { [$0.kind.rawValue, $0.title, $0.subtitle] }
-        let defaults = UserDefaults.standard
-        if inFlight.isEmpty {
-            defaults.removeObject(forKey: Self.breadcrumbKey)
-        } else {
-            defaults.set(inFlight, forKey: Self.breadcrumbKey)
+        let local = operations.compactMap { row -> Breadcrumb? in
+            guard row.isRunning, !row.kind.isInstant, daemonTasks[row.id] == nil else { return nil }
+            return Breadcrumb(id: row.id, kind: row.kind.rawValue, title: row.title, subtitle: row.subtitle, taskID: nil)
+        }
+        let entries = local + Array(daemonTasks.values)
+        if entries.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.breadcrumbKey)
+        } else if let data = try? PropertyListEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: Self.breadcrumbKey)
         }
     }
 
-    private func seedInterrupted() {
-        let defaults = UserDefaults.standard
-        let stored = defaults.array(forKey: Self.breadcrumbKey) as? [[String]] ?? []
-        guard !stored.isEmpty else { return }
-        defaults.removeObject(forKey: Self.breadcrumbKey)
-        operations = stored.compactMap { row in
-            guard row.count == 3, let kind = Kind(rawValue: row[0]) else { return nil }
-            return Operation(
-                kind: kind,
-                title: row[1],
-                subtitle: row[2],
-                state: .interrupted,
-                affected: [],
-                control: nil,
-                undo: nil,
-            )
+    private func restoreOperations() {
+        guard let data = UserDefaults.standard.data(forKey: Self.breadcrumbKey),
+              let saved = try? PropertyListDecoder().decode([Breadcrumb].self, from: data) else { return }
+        var seen = Set<UUID>()
+        var tasks = Set<UUID>()
+        for row in saved {
+            guard let kind = Kind(rawValue: row.kind), seen.insert(row.id).inserted else { continue }
+            if let key = row.taskID {
+                guard tasks.insert(key).inserted else { continue }
+                daemonTasks[row.id] = row
+            }
+            place(Operation(
+                id: row.id, kind: kind, title: row.title, subtitle: row.subtitle,
+                state: row.taskID == nil ? .interrupted : .running(nil), affected: [], control: nil,
+            ))
         }
-        guard !operations.isEmpty else { return }
-        // Deferred one hop so the scene has a window to present an alert from.
-        Task { [weak self] in
-            guard let self, !self.operations.isEmpty else { return }
-            FeedbackAlert.show(
-                String(localized: "Task Stopped"),
-                message: String(localized: "Fila closed before the task finished. Start it again."),
-            )
+        writeBreadcrumb()
+        for id in daemonTasks.keys { reconnect(id, handler: nil) }
+        if operations.contains(where: { !$0.isRunning }) {
+            Task {
+                FeedbackAlert.show(
+                    String(localized: "Task Stopped"),
+                    message: String(localized: "Fila closed before the task finished. Start it again."),
+                )
+            }
+        }
+    }
+
+    func restoreNotifiedJob(id: UUID, taskID: UUID, kind: Kind) async {
+        guard !operations.contains(where: { $0.id == id }),
+              let (job, snapshot) = try? await lookup(taskID, kind: kind),
+              snapshot.identifier == job.number,
+              case let .completed(result, skipped) = snapshot.status,
+              !operations.contains(where: { $0.id == id }) else { return }
+        place(Operation(
+            id: id, kind: kind, title: kind.runningTitle,
+            subtitle: Self.describe(snapshot.sources, destination: snapshot.destination),
+            state: .finished(result), affected: [], control: nil, skippedItems: skipped,
+        ))
+        trimFinished()
+        changed()
+    }
+
+    private func lookup(_ taskID: UUID, kind: Kind) async throws -> (LocalJobID, JobSnapshot) {
+        let pair = try await session.perform(retryOnDisconnect: true) { try await $0.lookupJob(taskID) }
+        let snapshot = pair.1
+        guard snapshot.taskID == taskID else { throw FilaFailure(code: .invalidRequest) }
+        switch (kind, snapshot.kind) {
+        case (.copy, .copy), (.move, .move), (.compress, .compress), (.extract, .extract): return pair
+        default: throw FilaFailure(code: .invalidRequest)
+        }
+    }
+
+    private func disconnectHandler(_ identity: UUID) -> JobTracker.Disconnect {
+        { [weak self] handler in
+            self?.reconnect(identity, handler: handler)
+        }
+    }
+
+    private func reconnect(_ identity: UUID, handler: JobTracker.Handler?) {
+        guard let row = daemonTasks[identity], let key = row.taskID, let kind = Kind(rawValue: row.kind) else { return }
+        if let index = operations.firstIndex(where: { $0.id == identity }), case .job = operations[index].control {
+            operations[index].control = nil
+        }
+        deliveryJobs[identity] = nil
+        Task { [self] in
+            while daemonTasks[identity]?.taskID == key {
+                do {
+                    try await jobs.reattach(key, lookup: { try await self.lookup(key, kind: kind) },
+                                            onDisconnect: disconnectHandler(identity)) { identifier, snapshot in
+                        guard let index = operations.firstIndex(where: { $0.id == identity && $0.isRunning }) else { return { _ in } }
+                        let request = JobRequest(kind: snapshot.kind, sources: snapshot.sources, destination: snapshot.destination)
+                        if case .task = operations[index].control {
+                            deliveryJobs[identity] = identifier
+                            if deliveryIsCancelled(identity) { Task { await self.stopDeliveryJob(identity) } }
+                        } else {
+                            operations[index].control = identifier.map(Control.job)
+                        }
+                        if let handler { return handler }
+                        operations[index].affected = Self.affectedDirectories(for: request)
+                        operations[index].affectedRecentPaths = Self.affectedRecentPaths(for: request)
+                        let tags = taggedSources(for: request)
+                        return { [weak self] event in
+                            switch event {
+                            case let .progress(progress):
+                                self?.report(identity, progress: progress)
+                            case let .completed(result, skipped):
+                                self?.indexDelivery(request, outcome: result, tagged: tags)
+                                self?.finish(identity, result, skipped: skipped)
+                            }
+                        }
+                    }
+                    return
+                } catch let failure as FilaFailure where failure.systemError == ECONNRESET {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                } catch {
+                    let failure = (error as? FilaFailure) ?? FilaFailure(errno: EIO)
+                    if let handler { handler(.completed(failure, skipped: 0)) }
+                    else { finish(identity, failure) }
+                    return
+                }
+            }
         }
     }
 }

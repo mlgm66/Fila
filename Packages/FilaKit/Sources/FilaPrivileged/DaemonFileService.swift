@@ -211,6 +211,18 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
         return LocalJobID(xpc_dictionary_get_uint64(reply, FilaWireKey.jobIdentifier), generation: link.generation)
     }
 
+    func lookupJob(_ taskID: UUID) async throws -> (LocalJobID, JobSnapshot) {
+        let link = try activeConnection()
+        let reply = try await send(.lookupJob, on: link) {
+            xpc_dictionary_set_string($0, FilaWireKey.taskID, taskID.uuidString)
+        }
+        guard let value = xpc_dictionary_get_value(reply, FilaWireKey.snapshot),
+              let snapshot = JobSnapshot(decoding: value), snapshot.taskID == taskID else {
+            throw FilaFailure(code: .invalidRequest)
+        }
+        return (LocalJobID(snapshot.identifier, generation: link.generation), snapshot)
+    }
+
     func cancelJob(_ identifier: LocalJobID) async throws {
         guard let link = currentConnection(for: identifier.generation) else { return }
         _ = try await send(.cancelJob, on: link) { request in

@@ -143,9 +143,12 @@ final class SearchViewController: TabContentViewController {
     /// Only the first time: coming Back to results keeps the keyboard down.
     private var hasActivatedSearch = false
     private var hasOfferedKeyboard = false
+    private var leavingSearch = false
+    private var popOnDismiss = false
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        leavingSearch = false
         resumeWalk()
         guard !hasActivatedSearch else { return }
         hasActivatedSearch = true
@@ -178,6 +181,8 @@ final class SearchViewController: TabContentViewController {
             || isBeingDismissed
             || navigationController?.isBeingDismissed == true
         {
+            leavingSearch = true
+            popOnDismiss = false
             navigationItem.searchController?.isActive = false
         }
     }
@@ -461,6 +466,15 @@ final class SearchViewController: TabContentViewController {
         start(query)
     }
 
+    private func closeSearch() {
+        guard !leavingSearch, let navigation = navigationController,
+              navigation.topViewController === self, navigation.viewControllers.count > 1,
+              navigation.transitionCoordinator == nil, viewIfLoaded?.window != nil else { return }
+        leavingSearch = true
+        stopSearch()
+        navigation.popViewController(animated: true)
+    }
+
     private func stopSearch() {
         walk?.cancel()
         walk = nil
@@ -528,11 +542,16 @@ final class SearchViewController: TabContentViewController {
 }
 
 extension SearchViewController: UISearchControllerDelegate {
-    /// The keyboard does not follow activation on its own, and at callback
-    /// time the presentation transition is still running — a direct
-    /// `becomeFirstResponder()` is refused. One runloop turn later the field
-    /// accepts the focus. A user-activated bar is already focused, making
-    /// this a harmless no-op there.
+    func willDismissSearchController(_: UISearchController) {
+        popOnDismiss = !leavingSearch
+    }
+
+    func didDismissSearchController(_: UISearchController) {
+        guard popOnDismiss else { return }
+        popOnDismiss = false
+        closeSearch()
+    }
+
     func didPresentSearchController(_ searchController: UISearchController) {
         guard !hasOfferedKeyboard else { return }
         hasOfferedKeyboard = true
@@ -560,7 +579,7 @@ extension SearchViewController: UISearchBarDelegate {
     }
 
     func searchBarCancelButtonClicked(_: UISearchBar) {
-        start("")
+        if navigationItem.searchController?.isActive != true { closeSearch() }
     }
 }
 

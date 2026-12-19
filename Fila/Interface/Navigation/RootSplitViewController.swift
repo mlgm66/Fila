@@ -362,6 +362,7 @@ final class RootSplitViewController: UISplitViewController {
     /// the same rule as every other way of naming one: a child descends,
     /// anything else jumps. See `FileBrowserViewController.open(directory:)`.
     func openInNewTab(_ path: String) {
+        dismissSidebarSheet()
         content.captureCurrentTab()
         guard let tab = tabs.open(path) else {
             openInCurrentTabAtCap(path)

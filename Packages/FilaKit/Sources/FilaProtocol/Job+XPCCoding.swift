@@ -15,6 +15,7 @@
             if let destination {
                 xpc_dictionary_set_string(request, FilaWireKey.destination, destination)
             }
+            if let taskID { xpc_dictionary_set_string(request, FilaWireKey.taskID, taskID.uuidString) }
             xpc_dictionary_set_bool(request, FilaWireKey.useTrash, useTrash)
             if let trashID {
                 xpc_dictionary_set_string(request, FilaWireKey.trashID, trashID.uuidString)
@@ -40,6 +41,13 @@
             let folderConflictCode = xpc_dictionary_get_uint64(request, FilaWireKey.folderConflict)
             let folderConflict = FolderConflict(rawValue: folderConflictCode)
             guard folderConflictCode == 0 || folderConflict != nil else { return nil }
+            var taskID: UUID?
+            if xpc_dictionary_get_value(request, FilaWireKey.taskID) != nil {
+                guard kind.persistsAcrossDisconnect,
+                      let raw = xpc_dictionary_get_string(request, FilaWireKey.taskID),
+                      let id = UUID(uuidString: String(cString: raw)) else { return nil }
+                taskID = id
+            }
             var trashID: UUID?
             if let text = xpc_dictionary_get_string(request, FilaWireKey.trashID) {
                 guard let identity = UUID(uuidString: String(cString: text)) else { return nil }
@@ -49,6 +57,7 @@
                 kind: kind,
                 sources: sources,
                 destination: xpc_dictionary_get_string(request, FilaWireKey.destination).map { String(cString: $0) },
+                taskID: taskID,
                 useTrash: xpc_dictionary_get_bool(request, FilaWireKey.useTrash),
                 trashID: trashID,
                 overwrite: xpc_dictionary_get_bool(request, FilaWireKey.overwrite),
@@ -108,6 +117,46 @@
                 currentPath: path ?? "",
                 isCommitting: xpc_dictionary_get_bool(message, FilaWireKey.committing),
             )))
+        }
+    }
+
+    public extension JobSnapshot {
+        func encoded() -> xpc_object_t {
+            let message: xpc_object_t
+            switch status {
+            case .running(nil):
+                message = xpc_dictionary_create(nil, nil, 0)
+                xpc_dictionary_set_uint64(message, FilaWireKey.jobIdentifier, identifier)
+                xpc_dictionary_set_bool(message, FilaWireKey.jobPhase, false)
+            case let .running(progress?):
+                message = JobEvent.progress(progress).encoded(jobIdentifier: identifier)
+            case let .completed(outcome, skipped):
+                message = JobEvent.completed(outcome, skipped: skipped).encoded(jobIdentifier: identifier)
+            }
+            JobRequest(kind: kind, sources: sources, destination: destination, taskID: taskID).encode(into: message)
+            return message
+        }
+
+        init?(decoding message: xpc_object_t) {
+            guard xpc_get_type(message) == FilaXPC.typeDictionary,
+                  let request = JobRequest(decoding: message), let taskID = request.taskID,
+                  let phase = xpc_dictionary_get_value(message, FilaWireKey.jobPhase),
+                  xpc_get_type(phase) == FilaXPC.typeBool else { return nil }
+            let identifier = xpc_dictionary_get_uint64(message, FilaWireKey.jobIdentifier)
+            guard identifier != 0 else { return nil }
+            let status: JobStatus
+            if xpc_bool_get_value(phase) {
+                guard let code = xpc_dictionary_get_value(message, FilaWireKey.code),
+                      xpc_get_type(code) == FilaXPC.typeInt64, FilaReplyCode(rawValue: xpc_int64_get_value(code)) != nil,
+                      case let .completed(outcome, skipped)? = JobEvent.decode(message)?.event else { return nil }
+                status = .completed(outcome, skipped: skipped)
+            } else if xpc_dictionary_get_value(message, FilaWireKey.bytesDone) != nil {
+                guard case let .progress(progress)? = JobEvent.decode(message)?.event else { return nil }
+                status = .running(progress)
+            } else {
+                status = .running(nil)
+            }
+            self.init(identifier: identifier, taskID: taskID, kind: request.kind, sources: request.sources, destination: request.destination, status: status)
         }
     }
 #endif

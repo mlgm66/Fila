@@ -249,8 +249,9 @@ check:
 		sh -n "$(ROOT_DIR)/Packaging/DEBIAN/$$hook" || exit 65; \
 		grep -nE '[A-Za-z0-9_@]2>' "$(ROOT_DIR)/Packaging/DEBIAN/$$hook" \
 			&& { echo "error: $$hook has a word glued to a redirect" >&2; exit 65; } || true; \
-		grep -q 'uicache' "$(ROOT_DIR)/Packaging/DEBIAN/$$hook" \
-			&& { echo "error: $$hook must not call uicache; uikittools triggers register the app" >&2; exit 65; } || true; \
+		if [[ "$$hook" != postinst ]] && grep -q 'uicache' "$(ROOT_DIR)/Packaging/DEBIAN/$$hook"; then \
+			echo "error: $$hook must leave removal to uikittools" >&2; exit 65; \
+		fi; \
 	done
 	@targets="$$(xcodebuild -project "$(PROJECT)" -list)" || exit $$?; \
 	for target in Filad FilaArchive Fila FilaSandboxed FilaCore FilaLocal FilaPrivileged FilaApplications FilaMusicLibrary FilaSMB FilaWebDAV; do \
@@ -422,8 +423,7 @@ _packages-sandboxed:
 shell_word = '$(subst ','\'',$(1))'
 
 # Build for FLAVOR and install it on the device behind `iproxy $(DEVICE_PORT) 22`.
-# The package's postinst boots the daemon; uikittools triggers register the app.
-# Neither step is duplicated here. Not echoed: the line carries the password.
+# 安装包负责启动服务并在升级时刷新 Fila 的应用注册。
 install: deb
 	@DEVICE_HOST=$(call shell_word,$(DEVICE_HOST)) DEVICE_PORT=$(call shell_word,$(DEVICE_PORT)) \
 	DEVICE_USER=$(call shell_word,$(DEVICE_USER)) DEVICE_PASSWORD=$(call shell_word,$(DEVICE_PASSWORD)) \

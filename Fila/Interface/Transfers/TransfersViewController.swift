@@ -76,6 +76,12 @@ final class TransfersViewController: UIViewController {
         let cell = UICollectionView.CellRegistration<TransferCell, UUID> { [weak self] cell, _, id in
             guard let self, let operation = center.operations.first(where: { $0.id == id }) else { return }
             cell.configure(operation)
+            let cancel = operation.isCancellable
+            cell.onAction = { [weak self] in
+                guard let self, let current = center.operations.first(where: { $0.id == id }) else { return }
+                if cancel, current.isCancellable { center.cancel(current) }
+                if !cancel, current.succeeded, current.undo != nil { center.undo(current) }
+            }
         }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collection, indexPath, id in
             collection.dequeueConfiguredReusableCell(using: cell, for: indexPath, item: id)
@@ -86,7 +92,9 @@ final class TransfersViewController: UIViewController {
             },
             footer: { section, content in
                 if section == .running {
-                    content.text = String(localized: "Tasks stop if you close Fila.")
+                    content.text = FileSession.shared.operations.hasDaemonTasks
+                        ? String(localized: "Copy, move, and archive tasks continue in the background even if you close Fila.")
+                        : String(localized: "Tasks stop if you close Fila.")
                 }
             },
         )
@@ -151,7 +159,7 @@ final class TransfersViewController: UIViewController {
             menu: nil,
         )
         controller.navigationItem.leftBarButtonItem?.accessibilityLabel = String(localized: "Close")
-        top.presentAsSheet(navigation)
+        top.presentAsSheet(navigation, detents: [.medium(), .large()])
     }
 }
 

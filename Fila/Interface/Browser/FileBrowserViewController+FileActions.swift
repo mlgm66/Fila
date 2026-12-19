@@ -32,7 +32,7 @@ extension FileBrowserViewController {
         if node.isNavigable, !isTrash {
             // Alone in its group: a folder's menu leads with where else the
             // folder can go, then everything that acts on it here.
-            file += FilaMenu.groups([actions.openInNewTabAction(for: path)])
+            file.append(actions.openInNewTabAction(for: path))
         }
         // A link's row now draws its target's icon, so "where does this
         // actually go" is the question the row raises and this is the answer to
@@ -59,8 +59,8 @@ extension FileBrowserViewController {
             })
         }
 
-        // No title: the menu was opened on the row, and its name is the row.
         return UIMenu(
+            title: node.name,
             children: actions.menuElements(
                 for: path,
                 node: node,
@@ -124,7 +124,8 @@ extension FileBrowserViewController {
         if isTrash {
             return FilaMenu.groups([selectAction] + navigation, display + [sort], [emptyTrashAction()])
         }
-        return FilaMenu.groups([selectAction] + creationActions(), navigation, display, [importMenu()], [sort])
+        let create = UIMenu(title: String(localized: "New"), image: UIImage(systemName: "plus"), children: creationActions())
+        return FilaMenu.groups([create], [selectAction] + navigation, display + [sort], [importMenu()])
     }
 
     /// The layout the list is in now, named and pictured: "Show as List" while
@@ -324,10 +325,7 @@ extension FileBrowserViewController {
                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
                   url.host?.isEmpty == false else { return }
             let center = session.operations
-            let operationID = center.download(url, into: directory)
-            // Use the extraction card's delayed presentation and cancellation;
-            // the returned identity also keeps simultaneous downloads separate.
-            OperationCoverViewController.present(.operation(operationID, in: center), from: self)
+            _ = center.download(url, into: directory)
         }
     }
 

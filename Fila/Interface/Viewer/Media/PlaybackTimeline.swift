@@ -129,7 +129,7 @@ extension UIButton {
         style.preferredSymbolConfigurationForImage = preferredSymbolConfigurationForImage(in: .normal)
         style.contentInsets = .zero
         style.baseForegroundColor = prominent ? .white : tintColor
-        if prominent { style.baseBackgroundColor = .tintColor }
+        if prominent { style.baseBackgroundColor = .systemBlue }
         configuration = style
     }
 

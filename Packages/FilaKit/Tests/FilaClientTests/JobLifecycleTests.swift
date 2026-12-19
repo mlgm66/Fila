@@ -96,6 +96,73 @@ struct JobLifecycleTests {
     }
 
     @Test @MainActor
+    func reattachUsesNewGenerationAndKeepsEarlyFinal() async throws {
+        let tracker = JobTracker()
+        let old = LocalJobID(3, generation: 1)
+        let next = LocalJobID(3, generation: 2)
+        let snapshot = JobSnapshot(identifier: 3, taskID: UUID(), kind: .move, sources: ["/a"], status: .running(nil))
+        var events: [JobEvent] = []
+        var pending: JobTracker.Handler?
+        try await tracker.start({ old }, onDisconnect: { pending = $0 }) { _ in { events.append($0) } }
+        tracker.receive(.disconnected(1))
+        let handle = try #require(pending)
+        #expect(events.isEmpty)
+        let done = JobEvent.completed(FilaFailure(code: .success, recoveryPaths: ["/backup"]), skipped: 1)
+        try await tracker.reattach(snapshot.taskID, lookup: {
+            tracker.receive(.event(old, .completed(FilaFailure(code: .cancelled), skipped: 0)))
+            tracker.receive(.event(next, done))
+            return (next, snapshot)
+        }) { id, _ in
+            #expect(id == next)
+            return handle
+        }
+        tracker.receive(.event(next, done))
+        tracker.receive(.disconnected(2))
+        #expect(events == [done])
+    }
+
+    @Test @MainActor
+    func historicalReceiptCannotTakeOverLiveNumber() async throws {
+        let tracker = JobTracker()
+        let id = LocalJobID(9, generation: 4)
+        let snapshot = JobSnapshot(identifier: 9, taskID: UUID(), kind: .copy, sources: ["/a"],
+                                   status: .completed(FilaFailure(code: .success), skipped: 2))
+        var live: [JobEvent] = []
+        var past: [JobEvent] = []
+        try await tracker.start { id } register: { _ in { live.append($0) } }
+        try await tracker.reattach(snapshot.taskID, lookup: { (id, snapshot) }) { current, _ in
+            #expect(current == nil)
+            return { past.append($0) }
+        }
+        #expect(live.isEmpty)
+        #expect(past == [.completed(FilaFailure(code: .success), skipped: 2)])
+        await #expect(throws: FilaFailure.self) {
+            try await tracker.reattach(UUID(), lookup: { (id, snapshot) }) { _, _ in { past.append($0) } }
+        }
+        let done = JobEvent.completed(FilaFailure(code: .cancelled), skipped: 0)
+        tracker.receive(.event(id, done))
+        #expect(live == [done])
+        #expect(past.count == 1)
+    }
+
+    @Test @MainActor
+    func lostAcknowledgementOnlyQueriesReceipt() async throws {
+        let tracker = JobTracker()
+        let id = LocalJobID(7, generation: 3)
+        let snapshot = JobSnapshot(identifier: 7, taskID: UUID(), kind: .copy, sources: ["/a"],
+                                   status: .completed(FilaFailure(code: .success), skipped: 0))
+        var writes = 0
+        var results: [JobEvent] = []
+        try await tracker.start({
+            writes += 1
+            throw FilaFailure(errno: ECONNRESET)
+        }, recover: { (id, snapshot) }) { _ in { results.append($0) } }
+        tracker.receive(.event(id, .completed(FilaFailure(code: .cancelled), skipped: 0)))
+        #expect(writes == 1)
+        #expect(results == [.completed(FilaFailure(code: .success), skipped: 0)])
+    }
+
+    @Test @MainActor
     func failedStartClearsUnclaimedEvents() async throws {
         let tracker = JobTracker()
         let id = LocalJobID(1, generation: 1)

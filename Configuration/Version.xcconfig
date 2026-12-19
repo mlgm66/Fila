@@ -5,5 +5,5 @@
 // silently shadows these and ships the wrong build number — `make check`
 // rejects that, keep it that way.
 
-MARKETING_VERSION = 1.2.3
+MARKETING_VERSION = 1.2.4
 CURRENT_PROJECT_VERSION = 321

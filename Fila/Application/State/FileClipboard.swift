@@ -44,7 +44,7 @@ final class FileClipboard {
     }
 
     var isPasting: Bool {
-        activePaste != nil
+        activePaste?.revision == revision
     }
 
     /// The absolute paths of the local entries, for the screens that still

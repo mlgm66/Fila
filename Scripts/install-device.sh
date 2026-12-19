@@ -130,9 +130,7 @@ if [[ "${2:-}" == --launch ]]; then
     fi'
 fi
 
-# `dpkg -i` runs the package's postinst to boot the daemon
-# (`launchctl bootstrap system`); uikittools triggers register the app with
-# SpringBoard. Neither step is duplicated here.
+# 安装包负责启动服务并在升级时刷新 Fila 的应用注册。
 #
 # The password reaches `sudo -S` down the ssh session's own stdin and is never
 # written into the remote command line. Spelling it into a quoted string there

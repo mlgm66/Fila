@@ -376,6 +376,10 @@ public final class DaemonLink: PrivilegedFileAccess, @unchecked Sendable {
         return identifier.owner != nil && xpc_dictionary_get_bool(reply, FilaWireKey.terminalExited)
     }
 
+    public func lookupJob(_ taskID: UUID) async throws -> (LocalJobID, JobSnapshot) {
+        try await service().lookupJob(taskID)
+    }
+
     public func cancelJob(_ identifier: LocalJobID) async throws {
         try await service().cancelJob(identifier)
     }

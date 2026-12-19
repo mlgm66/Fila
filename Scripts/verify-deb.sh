@@ -127,6 +127,8 @@ done
 # Every domain the old instance can live in is booted out before bootstrap:
 # roothide's launchctl can land the daemon in the per-user domain.
 postinst_body="$(dpkg-deb -I "$deb" postinst)"
+expect "Upgrade app registration" "$(grep -F '"$cache" -p ' <<<"$postinst_body" | sed 's/^ *//')" \
+    "\"\$cache\" -p \"$install_prefix/Applications/Fila.app\" || exit 1"
 expect "App data directory" "$(sed -n 's/^app_data=//p' <<<"$postinst_body")" "/var/mobile/Documents/$package_id"
 for domain in system user/501 gui/501; do
     grep -F "bootout \"$domain/\$label\"" <<<"$postinst_body" >/dev/null || {

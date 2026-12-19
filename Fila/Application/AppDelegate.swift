@@ -18,6 +18,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         catch { FilaLog.error("Terminal configuration cleanup failed: \(error)") }
         // Windows connecting in the moments after this are the ones iOS
         // restored; the tab store tells them from windows opened later.
+        TaskNotifications.shared.configure()
         BrowserTabStore.launchedAt = Date()
         DeviceIcons.prewarm()
         ExecutableWatch.start { [weak self] in self?.offerRelaunch() }

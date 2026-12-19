@@ -44,7 +44,8 @@ final class MusicTrackCell: UICollectionViewListCell {
         }
         contentView.addSubview(row)
         row.snp.makeConstraints { make in
-            make.edges.equalTo(contentView.layoutMarginsGuide)
+            make.leading.trailing.equalTo(contentView.layoutMarginsGuide)
+            make.top.bottom.equalToSuperview().inset(FilaUI.Spacing.small)
         }
         coverView.snp.makeConstraints { make in
             make.size.equalTo(FilaUI.minimumTapTarget)

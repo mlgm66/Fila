@@ -6,6 +6,9 @@ import UIKit
 
 /// 进行中的任务可点开进度或冲突；已完成的任务显示结果。
 final class TransferCell: UICollectionViewListCell {
+    var onAction: (() -> Void)?
+    private let actionButton = UIButton(type: .system)
+
     private let symbolView = UIImageView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
@@ -69,7 +72,17 @@ final class TransferCell: UICollectionViewListCell {
             $0.addArrangedSubview(progressView)
             $0.addArrangedSubview(numbers)
         }
-        let text = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel, progressStack, detailLabel]).then {
+        actionButton.configuration = .gray()
+        actionButton.configuration?.cornerStyle = .capsule
+        actionButton.configuration?.buttonSize = .small
+        actionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        actionButton.addAction(UIAction { [weak self] _ in self?.onAction?() }, for: .touchUpInside)
+        let header = UIStackView(arrangedSubviews: [titleLabel, actionButton]).then {
+            $0.axis = .horizontal
+            $0.alignment = .center
+            $0.spacing = FilaUI.Spacing.small
+        }
+        let text = UIStackView(arrangedSubviews: [header, subtitleLabel, progressStack, detailLabel]).then {
             $0.axis = .vertical
             $0.spacing = FilaUI.Spacing.compact
             $0.setCustomSpacing(FilaUI.Spacing.medium, after: subtitleLabel)
@@ -84,7 +97,7 @@ final class TransferCell: UICollectionViewListCell {
         text.snp.makeConstraints { make in
             make.leading.equalTo(symbolView.snp.trailing).offset(FilaUI.Spacing.medium)
             make.trailing.equalTo(contentView.layoutMarginsGuide)
-            make.top.bottom.equalTo(contentView.layoutMarginsGuide).inset(FilaUI.Spacing.compact)
+            make.top.bottom.equalToSuperview().inset(FilaUI.Spacing.medium)
         }
         separatorLayoutGuide.snp.makeConstraints { make in
             make.leading.equalTo(text)
@@ -141,10 +154,18 @@ final class TransferCell: UICollectionViewListCell {
             )
         }
 
-        isAccessibilityElement = true
-        accessibilityIdentifier = "fila.task." + operation.id.uuidString
-        accessibilityTraits = operation.isRunning && operation.kind.canReopen ? .button : .staticText
-        accessibilityLabel = [
+        let undoTitle = operation.succeeded ? operation.undo?.title : nil
+        let action = operation.isCancellable ? String(localized: "Cancel") : undoTitle
+        if actionButton.configuration?.title != action {
+            actionButton.configuration?.title = action
+        }
+        actionButton.isHidden = action == nil
+        isAccessibilityElement = false
+        titleLabel.isAccessibilityElement = true
+        titleLabel.accessibilityIdentifier = "fila.task." + operation.id.uuidString
+        titleLabel.accessibilityTraits = operation.isRunning && operation.kind.canReopen ? .button : .staticText
+        accessibilityElements = action == nil ? [titleLabel] : [titleLabel, actionButton]
+        titleLabel.accessibilityLabel = [
             titleLabel.text, operation.subtitle, detailLabel.text,
             progressStack.isHidden ? nil : amountLabel.text,
             progressStack.isHidden ? nil : percentageLabel.text,

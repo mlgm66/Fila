@@ -5,6 +5,17 @@ import Testing
 @Suite("Format detection")
 struct FileFormatTests {
     @Test
+    func `CAF is detected by extension or v1 header without catching plain text`() {
+        let cafHead = Data([0x63, 0x61, 0x66, 0x66, 0x00, 0x01, 0x00, 0x00, 0x64, 0x65, 0x73, 0x63])
+        #expect(FileFormat.detect(head: cafHead, name: "renamed.bin") == .audio)
+        #expect(FileFormat.isCoreAudio(head: cafHead, name: "renamed.bin"))
+        #expect(FileFormat.isCoreAudio(head: Data(), name: "voice.CAF"))
+        let plainText = Data("caffeine\n".utf8)
+        #expect(FileFormat.detect(head: plainText, name: "notes.txt") == .text)
+        #expect(!FileFormat.isCoreAudio(head: plainText, name: "notes.txt"))
+    }
+
+    @Test
     func `Content wins over the name, because half these files have no extension`() {
         #expect(FileFormat.detect(head: Data("bplist00".utf8), name: "anything.txt") == .propertyList)
         #expect(FileFormat.detect(head: Data([0xCF, 0xFA, 0xED, 0xFE, 0x0C]), name: "launchd") == .machO)

@@ -58,7 +58,8 @@
             }
             contentView.addSubview(row)
             row.snp.makeConstraints { make in
-                make.edges.equalTo(contentView.layoutMarginsGuide)
+                make.leading.trailing.equalTo(contentView.layoutMarginsGuide)
+                make.top.bottom.equalToSuperview().inset(FilaUI.Spacing.small)
                 make.height.greaterThanOrEqualTo(FilaUI.minimumTapTarget - 2 * FilaUI.Spacing.small)
             }
         }

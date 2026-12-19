@@ -25,7 +25,6 @@
 - 沿用 UIKit、SnapKit、Then 和现有弹窗与 Toast 封装。新增文案同步英语及 12 种译文。
 - `TabNavigationController` 复用 `TabActionBar` 的搜索、最近、收藏、设置和标签页按钮。iOS 26+ 各自使用独立玻璃背景。保留标题长按路径、选择工具栏及查看器隐藏底栏的行为。
 - 保留标签概览的可逆缩放、减少动态效果、拖动排序和关闭交互。检查快速连点和 iPad 侧栏展开时的卡片边界。页面实际显示后才记入最近访问。
-- 粘贴冲突回归用 `bash Tests/test-keyboard-paste.sh /path/to/Fila.app 27.2`，传入模拟器构建，验证一次 ⌘V 即弹窗，取消后文件不变。
 
 ## 构建与发布
 

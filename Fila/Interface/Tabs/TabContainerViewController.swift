@@ -34,7 +34,14 @@ final class TabContainerViewController: UIViewController {
 
     private var displayed: UIViewController?
     private var appearance: Appearance = .hidden
-    /// The zoom or crossfade between a tab and the overview, while it runs.
+    private lazy var tasksPanel = TasksPanelView().then {
+        $0.onTap = { TransfersViewController.presentAsSheet() }
+    }
+    private var tasksPanelBottomConstraint: Constraint?
+    private var tasksPanelCenter: Constraint?
+    private var tasksPanelWidth: Constraint?
+    private var panelArea: CGRect?
+
     private var transition: UIViewPropertyAnimator?
     private lazy var switcher = TabSwitcherViewController(content: self)
     private lazy var gridNavigation: UINavigationController = {
@@ -151,6 +158,54 @@ final class TabContainerViewController: UIViewController {
         false
     }
 
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        if #available(iOS 17.0, *) { view.keyboardLayoutGuide.usesBottomSafeArea = false }
+        view.addSubview(tasksPanel)
+        tasksPanel.snp.makeConstraints {
+            tasksPanelCenter = $0.centerX.equalToSuperview().constraint
+            tasksPanelWidth = $0.width.equalTo(420).constraint
+            tasksPanelBottomConstraint = $0.bottom.equalTo(view.snp.bottom).offset(-12).priority(.high).constraint
+            $0.bottom.lessThanOrEqualTo(view.keyboardLayoutGuide.snp.top).offset(-10)
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateTasksPanelLayout()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        updateTasksPanelLayout()
+    }
+
+    private func updateTasksPanelLayout() {
+        guard isViewLoaded else { return }
+        tasksPanel.setSuppressed(isShowingOverview || transition != nil)
+        guard let bottomConstraint = tasksPanelBottomConstraint else { return }
+        var area = view.safeAreaLayoutGuide.layoutFrame
+        if let nav = displayed as? UINavigationController {
+            if let page = nav.topViewController?.viewIfLoaded, page.window != nil, nav.transitionCoordinator == nil {
+                let content = page.convert(page.safeAreaLayoutGuide.layoutFrame, to: view)
+                let visible = area.intersection(content)
+                if !visible.isEmpty { area = visible }
+            }
+            if !nav.isToolbarHidden, nav.toolbar.window != nil {
+                let bar = nav.toolbar.convert(nav.toolbar.bounds, to: view)
+                if bar.minY >= view.bounds.midY, bar.minY < view.bounds.maxY {
+                    let bottom = min(bar.minY, view.bounds.maxY - view.safeAreaInsets.bottom - 64)
+                    area.size.height = max(0, min(area.maxY, bottom) - area.minY)
+                }
+            }
+        }
+        guard panelArea != area, area.width > 32 else { return }
+        panelArea = area
+        tasksPanelWidth?.update(offset: min(420, area.width - 32))
+        tasksPanelCenter?.update(offset: area.midX - view.bounds.midX)
+        bottomConstraint.update(offset: area.maxY - view.bounds.maxY - 10)
+    }
+
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         appearance = .appearing
@@ -251,6 +306,7 @@ final class TabContainerViewController: UIViewController {
 
     private func makeNavigation(_ stack: [UIViewController]) -> TabNavigationController {
         let navigation = TabNavigationController()
+        navigation.onToolbarVisibilityChanged = { [weak self] in self?.viewIfLoaded?.setNeedsLayout() }
         navigation.owner = owner
         navigation.setViewControllers(stack, animated: false)
         navigation.setToolbarHidden(navigation.topViewController?.toolbarItems?.isEmpty != false, animated: false)
@@ -463,12 +519,14 @@ final class TabContainerViewController: UIViewController {
             if let outgoing = previous?.viewIfLoaded, outgoing.superview === view {
                 view.insertSubview(next.view, belowSubview: outgoing)
             } else {
-                view.addSubview(next.view)
+                view.insertSubview(next.view, belowSubview: tasksPanel)
             }
             next.view.snp.makeConstraints { $0.edges.equalToSuperview() }
         }
         next.view.isHidden = false
         displayed = next
+        tasksPanel.setSuppressed(isShowingOverview || overview(in: previous) != nil)
+        view.setNeedsLayout()
         refreshSidebarButton()
         if added {
             next.didMove(toParent: self)
@@ -501,6 +559,7 @@ final class TabContainerViewController: UIViewController {
                 outgoing.viewIfLoaded?.removeFromSuperview()
                 if removeChild { outgoing.removeFromParent() }
             }
+            updateTasksPanelLayout()
             if isShowingOverview { captureCurrentTab() }
         }
     }

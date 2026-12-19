@@ -20,6 +20,7 @@ final class LogRecordViewController: UIViewController {
                 },
             ]),
         )
+        navigationItem.rightBarButtonItem?.title = String(localized: "More")
         navigationItem.rightBarButtonItem?.accessibilityLabel = String(localized: "More")
     }
 

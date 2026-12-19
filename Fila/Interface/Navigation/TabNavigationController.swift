@@ -5,6 +5,9 @@ import UIKit
 final class TabNavigationController: UINavigationController {
     weak var owner: RootSplitViewController?
 
+    var onToolbarVisibilityChanged: (() -> Void)?
+    private var lastToolbarFrame: CGRect?
+
     private lazy var bottomItems = TabActionBar.items { [weak self] action in
         self?.owner?.content.perform(action)
     }
@@ -34,6 +37,11 @@ final class TabNavigationController: UINavigationController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        let frame = isToolbarHidden ? nil : toolbar.frame
+        if lastToolbarFrame != frame {
+            lastToolbarFrame = frame
+            onToolbarVisibilityChanged?()
+        }
         if #available(iOS 16.0, *), let browser = topViewController as? FileBrowserViewController {
             browser.fitFolderTitle(in: navigationBar)
         }

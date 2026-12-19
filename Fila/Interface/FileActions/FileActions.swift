@@ -173,14 +173,10 @@ final class FileActions {
                 confirm(choose)
             }]
         } ?? []
-        let previewActions: [UIMenuElement] = preview.map { open in
-            [UIAction(title: String(localized: "Preview"), image: UIImage(systemName: "eye")) { _ in confirm(open) }]
-        } ?? []
-        // By name alone: a menu is built from a listing row, and sniffing the
-        // bytes of every archive-shaped name would be an `open(2)` per row.
-        // A name that lies costs one failed job, not a wrong file — but a
-        // folder called `Backup.zip` is not an archive under any reading.
         let isArchive = !node.isNavigable && FileFormat.detect(head: Data(), name: node.name) == .archive
+        let previewActions: [UIMenuElement] = isArchive ? preview.map { open in
+            [UIAction(title: String(localized: "Preview"), image: UIImage(systemName: "eye")) { _ in confirm(open) }]
+        } ?? [] : []
         let extraction: [UIMenuElement] = isArchive && offersExtraction ? [
             UIAction(
                 title: String(localized: "Extract"),
@@ -190,7 +186,7 @@ final class FileActions {
             },
         ] : []
         let tags: [UIMenuElement] = FileTagStore.shared.supports(path, kind: node.kind) ? [tagsAction([path], confirm: confirm)] : []
-        let inspection = additional + selection + previewActions + extraction + tags + properties
+        let inspection = selection + previewActions + extraction + tags + properties
         let isFolder = node.kind == .directory
         let operations = itemOperations(for: path, isFolder: isFolder, confirm: confirm)
         let shareSheet: [UIMenuElement] = includesShare && node.isShareable ? [
@@ -211,7 +207,7 @@ final class FileActions {
             },
         ]
         return MenuElements(
-            inspection: FilaMenu.groups(inspection),
+            inspection: FilaMenu.groups(additional, inspection),
             operations: FilaMenu.groups(operations),
             viewerOpening: viewing.isEmpty ? [] : FilaMenu.groups(viewing + sharing),
             trailingOperations: FilaMenu.groups(opening, destructive),
@@ -544,12 +540,12 @@ final class FileActions {
                     in: directory,
                 )
                 let request = JobRequest(kind: .compress, sources: paths, destination: destination, archive: options)
-                try await jobCover().show(job: center.startJob(
+                _ = try await center.startJob(
                     request,
                     kind: .compress,
                     title: OperationCenter.Kind.compress.runningTitle,
                     subtitle: OperationCenter.describe(paths, destination: directory),
-                ), in: center)
+                )
             } catch { report(error) }
         }
     }

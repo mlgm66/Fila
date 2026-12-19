@@ -17,7 +17,11 @@ final class AudioNowPlayingSession {
     private static var skipIntervals: ([NSNumber], [NSNumber])?
 
     private let id = UUID()
-    private let player: AVPlayer
+    private let player: AVPlayer?
+    private let audio: AVAudioPlayer?
+    private let onAudioChange: (() -> Void)?
+    private var elapsed: Double { audio?.currentTime ?? player?.currentTime().seconds ?? 0 }
+    private var rate: Float { audio.map { $0.isPlaying ? 1 : 0 } ?? player?.rate ?? 0 }
     private var info: [String: Any]
     private var observations: [NSKeyValueObservation] = []
     private var notifications: [NSObjectProtocol] = []
@@ -27,14 +31,28 @@ final class AudioNowPlayingSession {
     /// the meantime clears it, and the late activation then plays nothing.
     private var pendingResume: UUID?
 
-    init(player: AVPlayer, asset: AVAsset, fileName: String, metadataLoaded: @escaping (AudioMetadata, UIImage?) -> Void) {
-        self.player = player
-        info = [
+    init(audio: AVAudioPlayer, fileName: String, onChange: @escaping () -> Void) {
+        player = nil
+        self.audio = audio
+        onAudioChange = onChange
+        info = Self.initialInfo(fileName)
+        observeAudioSession()
+    }
+
+    private static func initialInfo(_ fileName: String) -> [String: Any] {
+        [
             MPMediaItemPropertyTitle: fileName,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyIsLiveStream: false,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
         ]
+    }
+
+    init(player: AVPlayer, asset: AVAsset, fileName: String, metadataLoaded: @escaping (AudioMetadata, UIImage?) -> Void) {
+        self.player = player
+        audio = nil
+        onAudioChange = nil
+        info = Self.initialInfo(fileName)
         observations = [
             player.observe(\.rate, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in self?.playbackChanged() }
@@ -59,15 +77,7 @@ final class AudioNowPlayingSession {
                 })
             }
         }
-        for name in [AVAudioSession.interruptionNotification, AVAudioSession.routeChangeNotification] {
-            notifications.append(NotificationCenter.default.addObserver(
-                forName: name,
-                object: AVAudioSession.sharedInstance(),
-                queue: .main,
-            ) { [weak self] notification in
-                Task { @MainActor [weak self] in self?.audioSessionChanged(notification) }
-            })
-        }
+        observeAudioSession()
         metadataTask = Task { [weak self] in
             let metadata = await AudioMetadata.load(from: asset)
             guard !Task.isCancelled, let self else { return }
@@ -77,11 +87,24 @@ final class AudioNowPlayingSession {
         }
     }
 
+    private func observeAudioSession() {
+        for name in [AVAudioSession.interruptionNotification, AVAudioSession.routeChangeNotification] {
+            notifications.append(NotificationCenter.default.addObserver(
+                forName: name,
+                object: AVAudioSession.sharedInstance(),
+                queue: .main,
+            ) { [weak self] notification in
+                Task { @MainActor [weak self] in self?.audioSessionChanged(notification) }
+            })
+        }
+    }
+
     deinit {
         metadataTask?.cancel()
         observations.forEach { $0.invalidate() }
         notifications.forEach { NotificationCenter.default.removeObserver($0) }
-        player.pause()
+        player?.pause()
+        audio?.pause()
         let token = id
         Task { @MainActor in Self.release(token, deactivateAudio: true) }
     }
@@ -95,7 +118,9 @@ final class AudioNowPlayingSession {
 
     private func pause() {
         pendingResume = nil
-        player.pause()
+        player?.pause()
+        audio?.pause()
+        onAudioChange?()
     }
 
     /// Native video playback keeps AVKit's own Now Playing integration. Yield
@@ -115,8 +140,9 @@ final class AudioNowPlayingSession {
         controller.updatesNowPlayingInfoCenter = true
     }
 
-    private func playbackChanged() {
-        if player.rate > 0 {
+    func playbackChanged() {
+        onAudioChange?()
+        if rate > 0 {
             claim()
         }
         publish()
@@ -213,15 +239,14 @@ final class AudioNowPlayingSession {
     }
 
     private var duration: Double? {
-        guard let seconds = player.currentItem?.duration.seconds, seconds.isFinite, seconds > 0 else { return nil }
+        guard let seconds = audio?.duration ?? player?.currentItem?.duration.seconds, seconds.isFinite, seconds > 0 else { return nil }
         return seconds
     }
 
     private func publish() {
         guard Self.ownerID == id else { return }
-        let elapsed = player.currentTime().seconds
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed.isFinite ? max(0, elapsed) : 0
-        info[MPNowPlayingInfoPropertyPlaybackRate] = player.timeControlStatus == .playing ? player.rate : 0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = player?.timeControlStatus == .waitingToPlayAtSpecifiedRate ? 0 : rate
         info[MPMediaItemPropertyPlaybackDuration] = duration
         let center = MPRemoteCommandCenter.shared()
         center.changePlaybackPositionCommand.isEnabled = duration != nil
@@ -283,21 +308,21 @@ final class AudioNowPlayingSession {
         case .toggle:
             // A resume still waiting on the session counts as playing, so the
             // second press of a quick double toggle cancels it.
-            if player.rate == 0, pendingResume == nil {
+            if rate == 0, pendingResume == nil {
                 resume()
             } else {
                 pause()
             }
         case .stop: stop()
         case let .seek(seconds): seek(to: seconds)
-        case let .skip(seconds): seek(to: player.currentTime().seconds + seconds)
+        case let .skip(seconds): seek(to: elapsed + seconds)
         }
         publish()
     }
 
     private func resume() {
         guard pendingResume == nil else { return }
-        if let duration, player.currentTime().seconds >= duration {
+        if let duration, elapsed >= duration {
             seek(to: 0)
         }
         let token = UUID()
@@ -306,13 +331,24 @@ final class AudioNowPlayingSession {
             guard let self, pendingResume == token else { return }
             pendingResume = nil
             guard Self.ownerID == id else { return }
-            player.play()
+            if let audio {
+                audio.play()
+                playbackChanged()
+            } else {
+                player?.play()
+            }
         }
     }
 
     private func seek(to seconds: Double) {
         guard seconds.isFinite, let duration else { return }
-        player.seek(to: CMTime(seconds: min(max(seconds, 0), duration), preferredTimescale: 600)) { [weak self] _ in
+        let target = min(max(seconds, 0), duration)
+        if let audio {
+            audio.currentTime = target
+            playbackChanged()
+            return
+        }
+        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] _ in
             Task { @MainActor [weak self] in self?.publish() }
         }
     }

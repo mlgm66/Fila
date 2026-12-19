@@ -93,6 +93,7 @@ installed_helper="$staging$install_prefix/usr/libexec/fila-archive"
 installed_plist="$staging$install_prefix/Library/LaunchDaemons/wiki.qaq.filad.plist"
 mkdir -p "$debian" "$(dirname "$installed_app")" "$(dirname "$installed_daemon")" "$(dirname "$installed_plist")"
 /usr/bin/ditto "$app_bundle" "$installed_app"
+/usr/bin/plutil -insert SBAppUsesLocalNotifications -bool YES "$installed_app/Info.plist"
 /usr/bin/ditto "$daemon_binary" "$installed_daemon"
 /usr/bin/ditto "$helper_binary" "$installed_helper"
 bash "$(dirname "$0")/sign-extensions.sh" "$installed_app" deb
