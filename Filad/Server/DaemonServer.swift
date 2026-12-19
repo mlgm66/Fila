@@ -306,6 +306,17 @@ final class DaemonServer: @unchecked Sendable {
                 withTemporary: string(FilaWireKey.path, in: message),
             )
 
+        case .replaceItemWithBackup:
+            guard let encoded = xpc_dictionary_get_value(message, FilaWireKey.expectedVersion),
+                  let version = FileVersion(decoding: encoded) else { throw FilaFailure(code: .invalidRequest) }
+            guard let result = try operations.replaceItem(
+                at: string(FilaWireKey.destination, in: message),
+                withTemporary: string(FilaWireKey.path, in: message),
+                keepingBackupOf: version,
+            ) else { throw FilaFailure(code: .invalidRequest) }
+            xpc_dictionary_set_string(reply, FilaWireKey.path, result.preservedPath)
+            xpc_dictionary_set_int64(reply, FilaWireKey.errno, Int64(result.systemError))
+
         case .mountPoints:
             let mounts = xpc_array_create(nil, 0)
             for mount in try operations.mountPoints() {

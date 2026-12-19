@@ -23,44 +23,48 @@
         @Test
         func `A stale link's failure leaves its replacement alone`() throws {
             let service = DaemonFileService(streams: FileEventStreams())
-            let stale = try service.activeConnection()
-            // The first failing reply on the old link drops it.
-            service.invalidate(generation: stale.generation)
-            // Another request builds the replacement.
-            let replacement = try service.activeConnection()
-            #expect(replacement.connection !== stale.connection)
-            // The next failing reply on the old link arrives.
-            service.invalidate(generation: stale.generation)
-            #expect(try service.activeConnection().connection === replacement.connection)
+            try service.queue.sync {
+                let stale = try service.activeConnection()
+                service.invalidate(generation: stale.generation)
+                let replacement = try service.activeConnection()
+                #expect(replacement.connection !== stale.connection)
+                service.invalidate(generation: stale.generation)
+                #expect(try service.activeConnection().connection === replacement.connection)
+            }
         }
 
-        /// The old link's own end — the invalid event its cancellation
-        /// produces — arrives after the replacement may already be running
-        /// jobs, and reporting it would end those jobs' rows as lost.
         @Test
-        func `Only the newest link's end is reported as a lost link`() throws {
-            let service = DaemonFileService(streams: FileEventStreams())
-            let stale = try service.activeConnection()
-            #expect(service.isNewest(stale.generation))
-            service.invalidate(generation: stale.generation)
-            // Retired, and nothing built since: its end is still the news.
-            #expect(service.isNewest(stale.generation))
-            let replacement = try service.activeConnection()
-            #expect(!service.isNewest(stale.generation))
-            #expect(service.isNewest(replacement.generation))
+        func lossIsReportedOncePerConnection() async throws {
+            let streams = FileEventStreams()
+            let service = DaemonFileService(streams: streams)
+            let expected = try service.queue.sync {
+                let first = try service.activeConnection()
+                service.invalidate(generation: first.generation)
+                service.invalidate(generation: first.generation)
+                let second = try service.activeConnection()
+                #expect(second.connection !== first.connection)
+                service.invalidate(generation: first.generation)
+                #expect(try service.activeConnection().connection === second.connection)
+                service.invalidate(generation: second.generation)
+                return [first.generation, second.generation]
+            }
+            streams.finish()
+            var lost: [UInt64] = []
+            for await case let .disconnected(generation) in streams.jobEvents { lost.append(generation) }
+            #expect(lost == expected)
         }
 
-        /// Its own end is then never reported, so the link a failing reply
-        /// retires is reported lost at that moment, before anything can
-        /// replace it: the jobs it carried died with it.
         @Test
-        func `Retiring a dead link reports it lost before a replacement exists`() throws {
+        func staleCancellationCannotUseNewConnection() async throws {
             let service = DaemonFileService(streams: FileEventStreams())
-            let losses = LossCount()
-            service.onLinkLost = { losses.bump() }
-            let stale = try service.activeConnection()
-            service.invalidate(generation: stale.generation)
-            #expect(losses.value >= 1)
+            let id = try service.queue.sync {
+                let old = try service.activeConnection()
+                service.invalidate(generation: old.generation)
+                let replacement = try service.activeConnection()
+                #expect(replacement.generation != old.generation)
+                return LocalJobID(1, generation: old.generation)
+            }
+            try await service.cancelJob(id)
         }
 
         @Test
@@ -72,18 +76,6 @@
             }
             // Dead for good, so the next request has to build a new one.
             #expect(try service.activeConnection().connection !== first.connection)
-        }
-    }
-
-    private final class LossCount: @unchecked Sendable {
-        private let lock = NSLock()
-        private var count = 0
-        func bump() {
-            lock.lock(); count += 1; lock.unlock()
-        }
-
-        var value: Int {
-            lock.lock(); defer { lock.unlock() }; return count
         }
     }
 #endif

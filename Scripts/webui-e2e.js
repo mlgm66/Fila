@@ -23,8 +23,10 @@ let page;
   page = await browser.newPage();
   await page.setViewport({ width: 1200, height: 760 });
   await page.authenticate({ username: 'fila', password: 's3cret' });
-  // Chrome ignores --lang on a zh system; the UI picks its strings from navigator.language.
-  await page.evaluateOnNewDocument(() => Object.defineProperty(navigator, 'language', { get: () => 'en-US' }));
+  await page.evaluateOnNewDocument(() => {
+    Object.defineProperty(navigator, 'language', { get: () => 'en-US' });
+    Object.defineProperty(navigator, 'languages', { get: () => ['en-US'] });
+  });
   const problems = [];
   // The test deliberately triggers a duplicate upload (412), a fake HEIC and a
   // missing file (404); those are the feature working, not problems.

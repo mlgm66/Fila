@@ -232,8 +232,11 @@ struct FindFilesIntent: AppIntent {
         // cost a full search.
         let wanted = min(limit, FileSearch.resultLimit)
         var found: [FileEntity] = []
-        await FileSearch.run(root: root, needle: needle, session: session, limit: wanted) { _ in } onHit: { hit in
-            found.append(FileEntity(directory: hit.directory, node: hit.node))
+        let criteria = FileSearchCriteria(text: needle, filters: SearchFilters(), includesHidden: true)
+        _ = try await IntentSupport.mapping {
+            try await FileSearch.run(root: root, criteria: criteria, session: session, limit: wanted) { _ in } onHit: { hit in
+                found.append(FileEntity(directory: hit.directory, node: hit.node))
+            }
         }
         return .result(value: found)
     }

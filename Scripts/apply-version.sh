@@ -14,8 +14,8 @@ fi
 version="${1#v}"
 build_number="${2:-}"
 
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-    echo "error: version must look like 1.2.3 (got '$1')" >&2
+[[ "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || {
+    echo "error: version must look like 1.2 or 1.2.3 (got '$1')" >&2
     exit 64
 }
 if [[ -n "$build_number" ]]; then

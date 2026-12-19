@@ -7,7 +7,7 @@ import Then
 import UIKit
 
 /// Each architecture has a short summary and separate lists for its metadata.
-final class MachOInspectorViewController: TabContentViewController {
+final class MachOInspectorViewController: TabContentViewController, PreviewPreparing {
     private enum Row {
         case fact(String, String)
         /// Tapping opens the entitlements as a property list tree.
@@ -37,6 +37,7 @@ final class MachOInspectorViewController: TabContentViewController {
         let label: String
     }
 
+    let opening = PreviewOpening()
     private let file: DescriptorFile
     private let table = UITableView(frame: .zero, style: .insetGrouped)
     private var readingTask: Task<Void, Never>?
@@ -64,15 +65,11 @@ final class MachOInspectorViewController: TabContentViewController {
 
         table.do {
             $0.delegate = self
-            $0.backgroundView = StatusView(content: .loading(String(localized: "Loading…")))
+            $0.backgroundView = opening.indicator
         }
         buildDataSource()
         view.addSubview(table)
         table.snp.makeConstraints { $0.edges.equalToSuperview() }
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
         reload()
     }
 
@@ -120,7 +117,7 @@ final class MachOInspectorViewController: TabContentViewController {
                     table.backgroundView = nil
                     let existing = Set(dataSource.snapshot().itemIdentifiers)
                     snapshot.reconfigureItems(snapshot.itemIdentifiers.filter(existing.contains))
-                    dataSource.apply(snapshot, animatingDifferences: true, completion: nil)
+                    dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in self?.opening.finish() }
                 } catch {
                     guard !Task.isCancelled else { return }
                     self?.showFailure(error)
@@ -138,6 +135,7 @@ final class MachOInspectorViewController: TabContentViewController {
             title: String(localized: "Unable to Read This File"),
             detail: FailureMessage.text(for: error),
         ))
+        opening.finish()
     }
 
     private func buildDataSource() {
@@ -307,13 +305,7 @@ extension MachOInspectorViewController: UITableViewDelegate {
     ) -> UIContextMenuConfiguration? {
         guard let item = dataSource.itemIdentifier(for: indexPath),
               case let .fact(_, value) = rows[item] else { return nil }
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            UIMenu(children: [
-                UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in
-                    UIPasteboard.general.string = value
-                },
-            ])
-        }
+        return copyContextMenu(value)
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
@@ -323,9 +315,11 @@ extension MachOInspectorViewController: UITableViewDelegate {
         case .fact, nil:
             break
         case let .entitlements(value):
-            pushDetail(PropertyListEditorViewController(title: String(localized: "Entitlements"), value: value))
+            let editor = PropertyListEditorViewController(title: String(localized: "Entitlements"), value: value)
+            navigationController?.pushViewController(editor, animated: true)
         case let .list(label, items):
-            pushDetail(KeyValueListViewController(title: label, rows: items.map { ("", $0) }))
+            let detail = KeyValueListViewController(title: label, rows: items.map { ("", $0) })
+            navigationController?.pushViewController(detail, animated: true)
         }
     }
 }

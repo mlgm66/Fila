@@ -1,5 +1,6 @@
 import FilaBackendKit
 import FilaBackendUI
+import FilaClient
 import UIKit
 
 @MainActor
@@ -8,26 +9,113 @@ enum FilaMenu {
         groups.filter { !$0.isEmpty }.map { UIMenu(options: .displayInline, children: $0) }
     }
 
-    /// A Go menu: the sidebar's destinations, then Go to Path.
-    static func destinations(
-        goToPath: @escaping () -> Void,
-        open: @escaping (String) -> Void,
-        openLocation: ((BackendLocation) -> Void)?,
-    ) -> [UIMenuElement] {
-        let path = UIAction(title: String(localized: "Go to Path…")) { _ in goToPath() }
-        return groups(sidebar(open: open, openLocation: openLocation), [path])
+    static var staysOpenWhileToggling: UIMenuElement.Attributes {
+        if #available(iOS 16.0, *) { return [.keepsMenuPresented] }
+        return []
     }
 
-    /// The sidebar's sections as submenus, in its order and with its
-    /// pictures — Places, Servers, Favorites, Mount Points, Recents — so no
-    /// menu that jumps somewhere offers less than the sidebar does.
-    /// `openLocation` nil leaves out what is not a folder: a catalogue and
-    /// a server, for a picker that can only choose a folder.
+    static func selectAction(enabled: Bool, perform: @escaping () -> Void) -> UIAction {
+        UIAction(
+            title: String(localized: "Select"),
+            image: UIImage(systemName: "checkmark.circle"),
+            attributes: enabled ? [] : .disabled,
+        ) { _ in perform() }
+    }
+
+    static func selectionButton(_ title: String, _ symbol: String, perform: @escaping () -> Void) -> UIBarButtonItem {
+        let item = UIBarButtonItem(image: UIImage(systemName: symbol), primaryAction: UIAction { _ in perform() })
+        item.title = title
+        item.accessibilityLabel = title
+        return item
+    }
+
+    static func layoutToggle(_ layout: BrowserLayout, apply: @escaping (BrowserLayout) -> Void) -> UIAction {
+        let isList = layout == .list
+        return UIAction(
+            title: isList ? String(localized: "Show as List") : String(localized: "Show as Grid"),
+            image: UIImage(systemName: isList ? "list.bullet" : "square.grid.2x2"),
+            attributes: staysOpenWhileToggling,
+        ) { _ in apply(isList ? .grid : .list) }
+    }
+
+    static func fileSort(
+        key: FileSortKey,
+        ascending: Bool,
+        foldersFirst: UIAction?,
+        apply: @escaping (FileSortKey, Bool) -> Void,
+    ) -> UIMenu {
+        let titles: [FileSortKey: String] = [
+            .name: String(localized: "Name"),
+            .date: String(localized: "Date"),
+            .size: String(localized: "Size"),
+            .kind: String(localized: "Kind"),
+        ]
+        let keys = FileSortKey.allCases.map { option in
+            UIAction(title: titles[option] ?? option.rawValue, state: key == option ? .on : .off) { _ in
+                apply(option, ascending)
+            }
+        }
+        let directions = [true, false].map { direction in
+            UIAction(
+                title: direction ? String(localized: "Ascending") : String(localized: "Descending"),
+                state: ascending == direction ? .on : .off,
+            ) { _ in apply(key, direction) }
+        }
+        return UIMenu(
+            title: String(localized: "Sort By"),
+            image: UIImage(systemName: "arrow.up.arrow.down"),
+            identifier: UIMenu.Identifier("fila.sort"),
+            children: [
+                UIMenu(options: [.displayInline, .singleSelection], children: keys),
+                UIMenu(options: [.displayInline, .singleSelection], children: directions),
+            ] + groups([foldersFirst].compactMap { $0 }),
+        )
+    }
+
+    static func foldersFirstAction(
+        attributes: UIMenuElement.Attributes = [],
+        didToggle: @escaping () -> Void = {},
+    ) -> UIAction {
+        let preferences = AppPreferences.shared
+        return UIAction(
+            title: String(localized: "Folders First"),
+            identifier: UIAction.Identifier("fila.sort.foldersFirst"),
+            attributes: attributes,
+            state: preferences.foldersFirst ? .on : .off,
+        ) { _ in
+            preferences.foldersFirst.toggle()
+            didToggle()
+        }
+    }
+
+    static func folderDestinations(
+        goToPath: @escaping () -> Void,
+        open: @escaping (String) -> Void,
+    ) -> [UIMenuElement] {
+        let path = UIAction(title: String(localized: "Go to Path…")) { _ in goToPath() }
+        let favorites = favoriteMenu(attributes: [], open: open).map { [$0] } ?? []
+        let destinations = placeMenus(attributes: [], open: open, openLocation: nil)
+            + otherCollections(includesRecents: true, attributes: [], showsPaths: false, open: open)
+        return groups(favorites + destinations, [path])
+    }
+
+    /// 标签页菜单可打开后端位置，目录选择器只接受本地目录。
     static func sidebar(
         attributes: UIMenuElement.Attributes = [],
         open: @escaping (String) -> Void,
         openLocation: ((BackendLocation) -> Void)?,
+        openFiles: ((UUID) -> Void)? = nil,
     ) -> [UIMenuElement] {
+        placeMenus(attributes: attributes, open: open, openLocation: openLocation)
+            + (favoriteMenu(attributes: attributes, open: open, openFiles: openFiles).map { [$0] } ?? [])
+            + otherCollections(includesRecents: openLocation == nil, attributes: attributes, open: open)
+    }
+
+    private static func placeMenus(
+        attributes: UIMenuElement.Attributes,
+        open: @escaping (String) -> Void,
+        openLocation: ((BackendLocation) -> Void)?,
+    ) -> [UIMenu] {
         let places = placeActions(attributes: attributes, open: open, openLocation: openLocation)
         let servers = SidebarLocation.servers.compactMap {
             root($0, attributes: attributes, openLocation: openLocation)
@@ -41,13 +129,10 @@ enum FilaMenu {
         }
         return submenu(String(localized: "Places"), places)
             + submenu(String(localized: "Servers"), servers)
-            + collections(attributes: attributes, open: open)
     }
 
-    /// The exact rows in Go > Places, also used by a long press on the
-    /// current breadcrumb. Build at menu-open time so capabilities are fresh.
-    static func placeActions(
-        attributes: UIMenuElement.Attributes = [],
+    private static func placeActions(
+        attributes: UIMenuElement.Attributes,
         open: @escaping (String) -> Void,
         openLocation: ((BackendLocation) -> Void)?,
     ) -> [UIAction] {
@@ -136,53 +221,119 @@ enum FilaMenu {
         FilePresentation.image(kind: .directory, name: (name as NSString).lastPathComponent)
     }
 
-    /// The favourites as checked folder rows: Go › Favorites and the current
-    /// breadcrumb's menu. The list is read when the menu opens, so a change
-    /// made since the menu was built is already there.
-    static func favoriteItems(
-        attributes: UIMenuElement.Attributes = [],
-        open: @escaping (String) -> Void,
-    ) -> UIDeferredMenuElement {
-        folders({ FileSession.shared.favoritePaths }, attributes: attributes, open: open)
+    private struct FolderMenuRow {
+        let path: String
+        let name: String
+        let image: UIImage?
+        let open: () -> Void
     }
 
     private static func folders(
         _ paths: @escaping @MainActor () -> [String],
         attributes: UIMenuElement.Attributes,
+        showsPaths: Bool,
         open: @escaping (String) -> Void,
+    ) -> UIDeferredMenuElement {
+        folderActions(attributes: attributes, subtitle: { row, _ in showsPaths ? row.path : nil }) { localRow in
+            var rows: [FolderMenuRow] = []
+            for path in paths() {
+                if let row = await localRow(path, nil, { open(path) }) { rows.append(row) }
+            }
+            return rows
+        }
+    }
+
+    private typealias LocalFolderRow = (String, String?, @escaping () -> Void) async -> FolderMenuRow?
+
+    private static func folderActions(
+        attributes: UIMenuElement.Attributes,
+        subtitle: @escaping (FolderMenuRow, Int) -> String?,
+        rows: @escaping (LocalFolderRow) async -> [FolderMenuRow],
     ) -> UIDeferredMenuElement {
         UIDeferredMenuElement.uncached { completion in
             Task { @MainActor in
                 let session = FileSession.shared
-                // After the handshake, which moves favourites that were inside
-                // a bootstrap the jailbreak has since replaced.
                 await session.ready()
                 let decoration = await SystemCapabilities.applications?.decorationLookup() ?? { _ in nil }
-                var actions: [UIMenuElement] = []
-                for path in paths() {
+                let entries = await rows { path, alias, open in
                     guard let details = try? await session.perform({ try await $0.details(of: path) }),
-                          details.node.isNavigable else { continue }
+                          details.node.isNavigable else { return nil }
                     let presentation = decoration(path)
                     var image = FilePresentation.image(for: details.node)
-                    if let identifier = presentation?.applicationIdentifier,
-                       let artwork = SystemCapabilities.applicationArtwork
-                    {
+                    if let identifier = presentation?.applicationIdentifier, let artwork = SystemCapabilities.applicationArtwork {
                         image = await artwork.icon(for: identifier) ?? image
                     }
-                    let name = presentation?.name ?? (path == "/" ? "/" : (path as NSString).lastPathComponent)
-                    actions.append(UIAction(
-                        title: name,
-                        subtitle: path,
-                        image: image,
-                        attributes: attributes,
-                    ) { _ in open(path) })
+                    let name = alias ?? presentation?.name ?? URL(fileURLWithPath: path).lastPathComponent
+                    return FolderMenuRow(path: path, name: name, image: image, open: open)
                 }
-                completion(actions)
+                let counts = Dictionary(grouping: entries, by: \.name).mapValues(\.count)
+                completion(entries.map { row in
+                    UIAction(
+                        title: FilePresentation.visibleName(row.name),
+                        subtitle: subtitle(row, counts[row.name] ?? 0),
+                        image: row.image,
+                        attributes: attributes,
+                    ) { _ in row.open() }
+                })
             }
         }
     }
 
-    static func collections(attributes: UIMenuElement.Attributes = [], open: @escaping (String) -> Void) -> [UIMenu] {
+    static func collections(
+        includesShortcuts: Bool = true,
+        attributes: UIMenuElement.Attributes = [],
+        open: @escaping (String) -> Void,
+    ) -> [UIMenu] {
+        let favorites = includesShortcuts ? favoriteMenu(attributes: attributes, open: open) : nil
+        return (favorites.map { [$0] } ?? [])
+            + otherCollections(includesRecents: includesShortcuts, attributes: attributes, open: open)
+    }
+
+    private static func favoriteMenu(
+        attributes: UIMenuElement.Attributes,
+        open: @escaping (String) -> Void,
+        openFiles: ((UUID) -> Void)? = nil,
+    ) -> UIMenu? {
+        let session = FileSession.shared
+        let favorites = {
+            session.personalFavorites.filter {
+                if case .local = $0 { return true }
+                return openFiles != nil
+            }
+        }
+        let paths = favorites().map { session.favoritePath($0) }
+        guard !paths.isEmpty else { return nil }
+        let actions = folderActions(attributes: attributes, subtitle: { row, count in
+            count > 1 ? (row.path as NSString).deletingLastPathComponent : nil
+        }) { localRow in
+            var rows: [FolderMenuRow] = []
+            for id in favorites() {
+                let path = session.favoritePath(id)
+                switch id {
+                case let .local(location):
+                    if let row = await localRow(path, session.local.favoriteAlias(location), { open(path) }) {
+                        rows.append(row)
+                    }
+                case let .files(id):
+                    guard let openFiles, let item = session.local.filesFavorite(id) else { continue }
+                    rows.append(FolderMenuRow(path: path, name: item.alias ?? item.name, image: folderIcon(named: path)) { openFiles(id) })
+                }
+            }
+            return rows
+        }
+        return UIMenu(
+            title: String(localized: "Favorites"),
+            image: compositeIcon(paths.compactMap(folderIcon(named:))) ?? FilePresentation.image(for: .artwork("folder")),
+            children: [actions],
+        )
+    }
+
+    private static func otherCollections(
+        includesRecents: Bool,
+        attributes: UIMenuElement.Attributes,
+        showsPaths: Bool = true,
+        open: @escaping (String) -> Void,
+    ) -> [UIMenu] {
         let session = FileSession.shared
         let mounts = UIDeferredMenuElement.uncached { completion in
             Task { @MainActor in
@@ -193,7 +344,7 @@ enum FilaMenu {
                         : (mount.path as NSString).lastPathComponent
                     return UIAction(
                         title: name,
-                        subtitle: mount.path,
+                        subtitle: showsPaths ? mount.path : nil,
                         image: UIImage(named: "FileIcons/drive-internal")?.withRenderingMode(.alwaysOriginal),
                         attributes: attributes,
                     ) { _ in open(mount.path) }
@@ -202,18 +353,10 @@ enum FilaMenu {
         }
         let folder = FilePresentation.image(for: .artwork("folder"))
         let drive = FilePresentation.image(for: .artwork("drive-internal"))
-        let favorites = session.favoritePaths
         let recents = session.recentPaths(limit: 8)
         // As the sidebar: an empty list is no row, and a sandboxed process
         // has no mount table to show.
         var menus: [UIMenu] = []
-        if !favorites.isEmpty {
-            menus.append(UIMenu(
-                title: String(localized: "Favorites"),
-                image: compositeIcon(favorites.compactMap(folderIcon(named:))) ?? folder,
-                children: [favoriteItems(attributes: attributes, open: open)],
-            ))
-        }
         if let backend = session.hello?.backend, backend != .local(reach: .container) {
             menus.append(UIMenu(
                 // The mounts are listed when the menu opens; the tile says
@@ -223,11 +366,11 @@ enum FilaMenu {
                 children: [mounts],
             ))
         }
-        if !recents.isEmpty {
+        if includesRecents, !recents.isEmpty {
             menus.append(UIMenu(
                 title: String(localized: "Recents"),
                 image: compositeIcon(recents.compactMap(folderIcon(named:))) ?? folder,
-                children: [folders({ recents }, attributes: attributes, open: open)],
+                children: [folders({ recents }, attributes: attributes, showsPaths: showsPaths, open: open)],
             ))
         }
         return menus

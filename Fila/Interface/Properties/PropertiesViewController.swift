@@ -6,7 +6,6 @@ import FilaFormats
 import FilaMedia
 import FilaProtocol
 import SnapKit
-import Then
 import UIKit
 
 /// Everything `statPath` found, and the parts of it that can be changed.
@@ -58,6 +57,14 @@ final class PropertiesViewController: TabContentViewController {
         case disclosure(label: String, value: String, action: Action)
         case recursive(Bool)
         case note(String)
+
+        static func plain(_ label: String, _ value: String) -> Row {
+            .fact(label: label, value: value, isMonospaced: false)
+        }
+
+        static func mono(_ label: String, _ value: String) -> Row {
+            .fact(label: label, value: value, isMonospaced: true)
+        }
     }
 
     /// The section is part of the identity so that two sections stating the same
@@ -67,6 +74,14 @@ final class PropertiesViewController: TabContentViewController {
         let section: Section
         let row: Row
     }
+
+    private static let durationFormatter: DateComponentsFormatter = {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.hour, .minute, .second]
+        formatter.unitsStyle = .positional
+        formatter.zeroFormattingBehavior = .pad
+        return formatter
+    }()
 
     private let link: any LocalFileAccess
     private let table = UITableView(frame: .zero, style: .insetGrouped)
@@ -101,12 +116,6 @@ final class PropertiesViewController: TabContentViewController {
         title = showsAdvanced ? String(localized: "Advanced Information") : String(localized: "Properties")
         if !showsAdvanced {
             installActionsMenu()
-            // The item, then this screen — drawn only in a tab, where a crumb
-            // on a folder goes back to its browser.
-            let screen = PathBarView.Crumb(title: title ?? "", icon: UIImage(systemName: "info.circle"))
-            decorationSource = details.node.kind == .directory
-                ? LocalPathDecoration(directory: details.path, screen: screen)
-                : LocalPathDecoration(path: details.path, icon: FilePresentation.image(for: details.node), screen: screen)
         }
     }
 
@@ -202,10 +211,10 @@ final class PropertiesViewController: TabContentViewController {
         guard details.node.kind == .directory else { return }
         let path = details.path
         folderTask = Task { [weak self] in
-            let totals = await FolderSize.count(path, session: .shared) { totals in
-                guard let self, !Task.isCancelled, details.path == path else { return }
-                folderTotals = totals
-                rebuild(animated: false)
+            let totals = await FolderSize.count(path, session: .shared) { [weak self] totals in
+                guard let self, !Task.isCancelled, self.details.path == path else { return }
+                self.folderTotals = totals
+                self.rebuild(animated: false)
             }
             guard let self, !Task.isCancelled, details.path == path, let totals else { return }
             folderTotals = totals
@@ -280,9 +289,8 @@ final class PropertiesViewController: TabContentViewController {
         }
         let more = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: UIMenu(children: [
             UIDeferredMenuElement.uncached { complete in
-                complete(actions.menuElements(for: path, node: node, includesProperties: false))
+                complete(actions.menuElements(for: path, node: node, includesProperties: false).combined)
             },
-            settingsMenuElement,
         ]))
         more.accessibilityLabel = String(localized: "More")
         trailingNavigationItems = [more]
@@ -352,14 +360,9 @@ final class PropertiesViewController: TabContentViewController {
                 content.text = String(localized: "Apply to Enclosed Items")
                 content.textProperties.numberOfLines = 0
                 cell.contentConfiguration = content
-                let toggle = UISwitch()
-                toggle.isOn = isOn
-                toggle.accessibilityLabel = content.text
-                toggle.addAction(UIAction { [weak self, weak toggle] _ in
-                    guard let toggle else { return }
-                    self?.applyRecursively = toggle.isOn
-                }, for: .valueChanged)
-                cell.accessoryView = toggle
+                cell.accessoryView = UISwitch.filaToggle(isOn: isOn, label: content.text) { [weak self] in
+                    self?.applyRecursively = $0
+                }
 
             case let .note(text):
                 var content = UIListContentConfiguration.cell()
@@ -403,42 +406,15 @@ final class PropertiesViewController: TabContentViewController {
                 (.dates, dateRows()),
             ]
             if details.node.kind == .regular {
-                if let mediaInformation {
-                    var rows: [Row] = []
-                    if let width = mediaInformation.width, let height = mediaInformation.height, width > 0, height > 0 {
-                        rows.append(.fact(
-                            label: String(localized: "Resolution"),
-                            value: "\(width.formatted(.number.precision(.fractionLength(0)))) × \(height.formatted(.number.precision(.fractionLength(0))))",
-                            isMonospaced: false,
-                        ))
-                    }
-                    if let duration = mediaInformation.duration {
-                        let formatter = DateComponentsFormatter()
-                        formatter.allowedUnits = [.hour, .minute, .second]
-                        formatter.unitsStyle = .positional
-                        formatter.zeroFormattingBehavior = .pad
-                        rows.append(.fact(
-                            label: String(localized: "Duration"),
-                            value: formatter.string(from: duration) ?? "",
-                            isMonospaced: false,
-                        ))
-                    }
-                    if let rate = mediaInformation.frameRate {
-                        rows.append(.fact(
-                            label: String(localized: "Frame Rate"),
-                            value: String(localized: "\(rate.formatted(.number.precision(.fractionLength(0 ... 3)))) fps"),
-                            isMonospaced: false,
-                        ))
-                    }
-                    if !rows.isEmpty {
-                        summary.insert((.media, rows), at: 2)
-                    }
+                let media = mediaRows()
+                if !media.isEmpty {
+                    summary.insert((.media, media), at: 2)
                 }
                 if let checksums {
                     summary.append((.checksums, [
-                        .fact(label: "MD5", value: checksums.md5, isMonospaced: true),
-                        .fact(label: "SHA-1", value: checksums.sha1, isMonospaced: true),
-                        .fact(label: "SHA-256", value: checksums.sha256, isMonospaced: true),
+                        .mono("MD5", checksums.md5),
+                        .mono("SHA-1", checksums.sha1),
+                        .mono("SHA-256", checksums.sha256),
                     ]))
                 } else {
                     summary.append((.checksums, [.disclosure(
@@ -474,6 +450,24 @@ final class PropertiesViewController: TabContentViewController {
         dataSource.apply(snapshot, animatingDifferences: animated)
     }
 
+    private func mediaRows() -> [Row] {
+        guard let info = mediaInformation else { return [] }
+        var rows: [Row] = []
+        if let width = info.width, let height = info.height, width > 0, height > 0 {
+            rows.append(.plain(
+                String(localized: "Resolution"),
+                "\(width.formatted(.number.precision(.fractionLength(0)))) × \(height.formatted(.number.precision(.fractionLength(0))))",
+            ))
+        }
+        if let duration = info.duration {
+            rows.append(.plain(String(localized: "Duration"), Self.durationFormatter.string(from: duration) ?? ""))
+        }
+        if let rate = info.frameRate {
+            rows.append(.plain(String(localized: "Frame Rate"), String(localized: "\(rate.formatted(.number.precision(.fractionLength(0 ... 3)))) fps")))
+        }
+        return rows
+    }
+
     private func itemRows() -> [Row] {
         var rows: [Row] = [
             .summary,
@@ -495,8 +489,8 @@ final class PropertiesViewController: TabContentViewController {
         guard let totals = folderTotals else {
             let placeholder = String(localized: "Counting…")
             return [
-                .fact(label: String(localized: "Size"), value: placeholder, isMonospaced: false),
-                .fact(label: String(localized: "On Disk"), value: placeholder, isMonospaced: false),
+                .plain(String(localized: "Size"), placeholder),
+                .plain(String(localized: "On Disk"), placeholder),
             ]
         }
         /// While the walk runs, the short label and the word that says it is
@@ -508,13 +502,9 @@ final class PropertiesViewController: TabContentViewController {
         }
         let count = totals.items.formatted()
         var rows: [Row] = [
-            .fact(label: String(localized: "Size"), value: value(totals.size), isMonospaced: false),
-            .fact(label: String(localized: "On Disk"), value: value(totals.allocatedSize), isMonospaced: false),
-            .fact(
-                label: String(localized: "Items"),
-                value: counting ? String(localized: "\(count) (Counting…)") : count,
-                isMonospaced: false,
-            ),
+            .plain(String(localized: "Size"), value(totals.size)),
+            .plain(String(localized: "On Disk"), value(totals.allocatedSize)),
+            .plain(String(localized: "Items"), counting ? String(localized: "\(count) (Counting…)") : count),
         ]
         if !counting, totals.unreadableFolders > 0 {
             rows.append(.note(String(
@@ -526,26 +516,18 @@ final class PropertiesViewController: TabContentViewController {
 
     private func fileSizeRows() -> [Row] {
         [
-            .fact(
-                label: String(localized: "Size"),
-                value: Self.bytes(details.node.size),
-                isMonospaced: false,
-            ),
+            .plain(String(localized: "Size"), Self.bytes(details.node.size)),
             // Different from the size for anything sparse, APFS-cloned or
             // compressed, which on a phone is most of the system volume.
-            .fact(
-                label: String(localized: "On Disk"),
-                value: Self.bytes(details.node.allocatedSize),
-                isMonospaced: false,
-            ),
+            .plain(String(localized: "On Disk"), Self.bytes(details.node.allocatedSize)),
         ]
     }
 
     private func dateRows() -> [Row] {
         [
-            .fact(label: String(localized: "Modified"), value: Self.date(details.node.modified), isMonospaced: false),
-            .fact(label: String(localized: "Created"), value: Self.date(details.node.created), isMonospaced: false),
-            .fact(label: String(localized: "Accessed"), value: Self.date(details.node.accessed), isMonospaced: false),
+            .plain(String(localized: "Modified"), Self.date(details.node.modified)),
+            .plain(String(localized: "Created"), Self.date(details.node.created)),
+            .plain(String(localized: "Accessed"), Self.date(details.node.accessed)),
         ]
     }
 
@@ -571,11 +553,7 @@ final class PropertiesViewController: TabContentViewController {
             // Shown, not edited. An ACL is a list of entries with inheritance
             // rules, and an editor for one is its own screen; what matters here
             // is knowing that the mode is not the whole story.
-            rows.append(.fact(
-                label: String(localized: "Access Control List"),
-                value: String(localized: "Present"),
-                isMonospaced: false,
-            ))
+            rows.append(.plain(String(localized: "Access Control List"), String(localized: "Present")))
         }
         if details.node.kind == .directory {
             rows.append(.recursive(applyRecursively))
@@ -607,36 +585,23 @@ final class PropertiesViewController: TabContentViewController {
             system.append("arch")
         }
         if !system.isEmpty {
-            rows.append(.fact(
-                label: String(localized: "System Flags"),
-                value: system.joined(separator: ", "),
-                isMonospaced: true,
-            ))
+            rows.append(.mono(String(localized: "System Flags"), system.joined(separator: ", ")))
         }
         // Only when there is something in it. On the overwhelming majority of
         // files this reads "0x00000000", and a row that says nothing on every
         // screen is what turns a list of facts into a wall.
         if flags != 0 {
-            rows.append(.fact(
-                label: String(localized: "Raw Value"),
-                value: String(format: "0x%08x", flags),
-                isMonospaced: true,
-            ))
+            rows.append(.mono(String(localized: "Raw Value"), String(format: "0x%08x", flags)))
         }
         return rows
     }
 
     private func linkRows() -> [Row] {
         guard let link = details.node.link else { return [] }
-        var rows: [Row] = [
-            .fact(label: String(localized: "Target"), value: link.target, isMonospaced: true),
+        return [
+            .mono(String(localized: "Target"), link.target),
+            .plain(String(localized: "Resolves To"), link.resolvedKind.map(Self.name(of:)) ?? String(localized: "Does not exist")),
         ]
-        rows.append(.fact(
-            label: String(localized: "Resolves To"),
-            value: link.resolvedKind.map(Self.name(of:)) ?? String(localized: "Does not exist"),
-            isMonospaced: false,
-        ))
-        return rows
     }
 
     private func extendedAttributeRows() -> [Row] {
@@ -658,12 +623,12 @@ final class PropertiesViewController: TabContentViewController {
 
     private func identityRows() -> [Row] {
         [
-            .fact(label: String(localized: "Hard Links"), value: String(details.node.linkCount), isMonospaced: false),
-            .fact(label: String(localized: "Inode"), value: String(details.node.inode), isMonospaced: true),
+            .plain(String(localized: "Hard Links"), String(details.node.linkCount)),
+            .mono(String(localized: "Inode"), String(details.node.inode)),
             // The path the daemon resolved, which is what every decision it made
             // was made about — `/var/mobile` reads back as `/private/var/mobile`
             // and that difference is the whole reason the guard works.
-            .fact(label: String(localized: "Resolved Path"), value: details.path, isMonospaced: true),
+            .mono(String(localized: "Resolved Path"), details.path),
         ]
     }
 
@@ -719,9 +684,10 @@ final class PropertiesViewController: TabContentViewController {
         case .owner: editOwner()
         case .group: editGroup()
         case .flags:
-            pushDetail(FileFlagsEditorViewController(flags: details.node.systemFlags) { [weak self] flags in
+            let editor = FileFlagsEditorViewController(flags: details.node.systemFlags) { [weak self] flags in
                 self?.apply(AttributeChange(systemFlags: flags))
-            })
+            }
+            navigationController?.pushViewController(editor, animated: true)
         case .advanced:
             let advanced = PropertiesViewController(details: details, link: link, showsAdvanced: true)
             advanced.applyRecursively = applyRecursively
@@ -729,7 +695,7 @@ final class PropertiesViewController: TabContentViewController {
                 self?.details = details
                 self?.rebuild()
             }
-            pushDetail(advanced)
+            navigationController?.pushViewController(advanced, animated: true)
         case let .extendedAttribute(name): showAttribute(named: name)
         }
     }
@@ -838,7 +804,7 @@ final class PropertiesViewController: TabContentViewController {
                 return
             }
             apply(value)
-        }
+        }.withFilledAlertButtons()
         present(alert, animated: true)
     }
 
@@ -966,7 +932,7 @@ extension PropertiesViewController: UITableViewDelegate {
                 context.addAction(title: String.LocalizationValue("Copy"), attribute: .accent) {
                     context.dispose { Self.copy(value) }
                 }
-            }
+            }.withFilledAlertButtons()
             present(alert, animated: true)
         }
     }

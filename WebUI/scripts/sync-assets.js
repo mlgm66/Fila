@@ -40,14 +40,22 @@ for (const appearance of ['light', 'dark']) {
   }
 }
 
-// Extension → format, read off FileFormat.swift's own switch so the two never drift.
-const swift = fs.readFileSync(path.join(repo, 'Packages/FilaKit/Sources/FilaFormats/FileFormat.swift'), 'utf8');
+// Extension → format, from the catalog and the detector's remaining cases.
+const source = path.join(repo, 'Packages/FilaKit/Sources/FilaFormats');
+const catalog = fs.readFileSync(path.join(source, 'FileAssociation.swift'), 'utf8');
+const swift = fs.readFileSync(path.join(source, 'FileFormat.swift'), 'utf8');
 const table = swift.slice(swift.indexOf('func extensionMatch'));
 const formats = {};
+for (const [, format, extensions] of catalog.matchAll(/\(\.(\w+), """([\s\S]*?)"""\)/g)) {
+  for (const ext of extensions.trim().split(/\s+/)) {
+    if (ext in formats) throw new Error(`duplicate file association for ${ext}`);
+    formats[ext] = format;
+  }
+}
+if (!formats.plist || !formats.zip) throw new Error('could not read the file association catalog');
 for (const m of table.matchAll(/case\s+((?:"[^"]+",?\s*)+):\s*(?:return\s+)?\.(\w+)/g)) {
   for (const ext of m[1].match(/"([^"]+)"/g)) formats[ext.slice(1, -1)] = m[2];
 }
-if (!formats.plist || !formats.zip) throw new Error('could not read extensionMatch from FileFormat.swift');
 fs.writeFileSync(path.join(out, 'formats.json'), JSON.stringify(formats, null, 2) + '\n');
 
 console.log(`synced accent ${accentLight}/${accentDark}, ${Object.keys(formats).length} extensions`);

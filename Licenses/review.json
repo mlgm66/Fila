@@ -5,6 +5,10 @@
     "runestone.xcframework": "90576ae5769b1e0ba49b8616cf2de045a8dc36af"
   },
   "notices": {
+    "swiftdraw/LICENSE.txt": {
+      "sha256": "0952fa14f101b00996c24fd6a678611feef5cb0902e8ce28949cea7cb0eb2aa7",
+      "license": "Zlib"
+    },
     "app/Fila": {
       "sha256": "79b8af7a9877c42384ecc70ee213d554ec4ba0c65a029ff3e6af2fe045595523",
       "license": "MIT"

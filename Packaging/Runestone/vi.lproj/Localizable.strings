@@ -1,0 +1,5 @@
+"menu.item_title.replace" = "Thay thế";
+"undo.action_name.move_lines_down" = "Di chuyển dòng xuống";
+"undo.action_name.move_lines_up" = "Di chuyển dòng lên";
+"undo.action_name.replace_all" = "Thay thế tất cả";
+"undo.action_name.typing" = "Nhập văn bản";

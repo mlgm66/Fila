@@ -1,3 +1,4 @@
+import FilaFileOps
 import Foundation
 import UIKit
 
@@ -34,6 +35,31 @@ struct BrowserTab: Codable {
     /// rather than by depth so a tab that walks back up and down again lands
     /// where it was both times.
     var offsets: [String: Double] = [:]
+    var scrollAnchors: [String: BrowserScrollPosition.Anchor]?
+
+    func scrollPosition(for path: String) -> BrowserScrollPosition? {
+        guard let offset = offsets[path] else { return nil }
+        return BrowserScrollPosition(offset: offset, anchor: scrollAnchors?[path])
+    }
+
+    func mappingPaths(_ transform: (String) -> String?) -> BrowserTab? {
+        var mapped = self
+        mapped.stack = []
+        mapped.offsets = [:]
+        var anchors: [String: BrowserScrollPosition.Anchor] = [:]
+        for path in stack {
+            guard let target = transform(path) else { return nil }
+            if mapped.stack.last != target {
+                mapped.stack.append(target)
+            }
+            if let position = scrollPosition(for: path) {
+                mapped.offsets[target] = position.offset
+                anchors[target] = position.anchor
+            }
+        }
+        mapped.scrollAnchors = anchors.isEmpty ? nil : anchors
+        return mapped
+    }
 
     /// The row highlighted in the top directory, by name. A name and not an
     /// index for the same reason `fila://reveal` uses one: the listing streams,
@@ -52,15 +78,18 @@ struct BrowserTab: Codable {
     }
 }
 
+struct BrowserScrollPosition {
+    struct Anchor: Codable {
+        let name: String
+        let distanceFromTop: Double
+    }
+
+    let offset: Double
+    let anchor: Anchor?
+}
+
 extension BrowserTab {
-    /// A tab that starts at one directory, with the way out of it already in
-    /// the stack.
-    ///
-    /// **The stack is the path.** A tab opened at `/var/mobile/Documents` holds
-    /// `/`, `/var`, `/var/mobile`, `/var/mobile/Documents` — so Back is always
-    /// one component shallower and the breadcrumb and Back can never disagree
-    /// about which way is out. See `FileBrowserViewController.open(directory:)` for
-    /// the rule in full and for the bug that came of not having one.
+    /// 创建标签页时把路径的祖先加入导航栈，让返回按钮逐级回到父目录。
     @MainActor init(path: String) {
         self.init(stack: Self.chain(to: path))
     }
@@ -78,16 +107,14 @@ extension BrowserTab {
             prefix += "/" + component
             chain.append(prefix)
         }
-        // This is navigation history, not a filesystem permission boundary.
-        // Inside a sandbox the backend's root — Documents — is where the
-        // walk starts: nothing above it is offered, so neither Back nor the
-        // breadcrumb leads there.
+        // 沙盒导航栈从本地后端的根目录开始。
         if case .local(.container) = FileSession.shared.hello?.backend {
             let root = FileSession.shared.local.rootPath
             let roots = [root, URL(fileURLWithPath: root).resolvingSymlinksInPath().path]
             if let start = chain.firstIndex(where: roots.contains) {
                 return Array(chain[start...])
             }
+            return [root, path]
         }
         return chain
     }
@@ -114,9 +141,7 @@ final class BrowserTabStore {
     /// without becoming a scrolling archive of everywhere you have ever been.
     private static let limit = 16
 
-    /// How deep one tab's remembered history goes. Beyond this the oldest
-    /// ancestors are dropped: the way *out* of a folder is the breadcrumb, not
-    /// thirty Back taps, so the far end of a long walk is worth nothing.
+    /// 限制标签页保存的历史深度。继续返回时按需打开父目录。
     private static let depthLimit = 32
 
     /// How many windows' lists are kept for windows that are not open. A
@@ -156,6 +181,7 @@ final class BrowserTabStore {
     private struct State {
         var tabs: [BrowserTab]
         var currentID: UUID
+        var hasRestoredTabs: Bool
     }
 
     /// Read on first use, not at construction: the scene connects — and this
@@ -221,7 +247,24 @@ final class BrowserTabStore {
         tabs.count >= Self.limit
     }
 
+    var hasRestoredTabs: Bool { loaded.hasRestoredTabs }
+
     // MARK: - Writing
+
+    /// 普通启动优先复用当前标签，未命中时只替换活动标签的目录。
+    func selectLaunchDirectory(_ path: String) {
+        let target = (try? FilaPath.resolve(path)) ?? path
+        func matches(_ tab: BrowserTab) -> Bool {
+            tab.path == path || ((try? FilaPath.resolve(tab.path)) ?? tab.path) == target
+        }
+        if matches(current) { return }
+        if let existing = tabs.first(where: matches) {
+            select(existing.id)
+            return
+        }
+
+        record(currentID, stack: BrowserTab.chain(to: path), scrollPositions: [:], selection: nil)
+    }
 
     /// Opens `path` in a new tab and makes it current, or answers `nil` at the
     /// cap. The caller decides what to do instead — nothing here silently
@@ -315,7 +358,7 @@ final class BrowserTabStore {
     /// what is actually on screen. The tab is named rather than taken to be
     /// the current one: a tab opened from a menu is current before its page
     /// is on screen, while the page being written down is still the old one.
-    func record(_ id: UUID, stack: [String], offsets: [String: Double], selection: String?) {
+    func record(_ id: UUID, stack: [String], scrollPositions: [String: BrowserScrollPosition], selection: String?) {
         guard let top = stack.last, let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         // A stack is a path: each directory the parent of the next. The live
         // stack can hold a browser pushed over screens that are not
@@ -332,7 +375,10 @@ final class BrowserTabStore {
         loaded.tabs[index].stack = trimmed
         // Offsets for directories that are no longer in the stack are dropped
         // with them, which is what keeps this dictionary from being a log.
-        loaded.tabs[index].offsets = offsets.filter { trimmed.contains($0.key) }
+        let positions = scrollPositions.filter { trimmed.contains($0.key) }
+        let anchors = positions.compactMapValues(\.anchor)
+        loaded.tabs[index].offsets = positions.mapValues(\.offset)
+        loaded.tabs[index].scrollAnchors = anchors.isEmpty ? nil : anchors
         loaded.tabs[index].selection = selection
         save(notify: false)
     }
@@ -366,7 +412,8 @@ final class BrowserTabStore {
             adoption = adoptOrphan()
             stored = adoption.map { ($0.tabs, $0.current) }
         }
-        var tabs = stored?.tabs ?? []
+        let local = FileSession.shared.local
+        var tabs = stored?.tabs.compactMap { $0.mappingPaths(local.restoredNavigationPath) } ?? []
         var current = stored?.current
         if adoption != nil {
             // Fresh identities. The orphan's keys outlive a kill between the
@@ -396,17 +443,23 @@ final class BrowserTabStore {
                 } else {
                     tabs[index].stack = BrowserTab.chain(to: root)
                     tabs[index].offsets = [:]
+                    tabs[index].scrollAnchors = nil
                     tabs[index].selection = nil
                 }
             }
         }
+        let hasRestoredTabs = !tabs.isEmpty
         if tabs.isEmpty {
-            tabs = [BrowserTab(path: AppPreferences.shared.launchDirectory)]
+            tabs = [BrowserTab(path: FileSession.shared.local.rootPath)]
         }
         // The remembered tab, if it is still one of them — a plist that was
         // edited, truncated or written by an older build is not a reason to
         // start with no tab at all.
-        let state = State(tabs: tabs, currentID: tabs.first { $0.id == current }?.id ?? tabs[0].id)
+        let state = State(
+            tabs: tabs,
+            currentID: tabs.first { $0.id == current }?.id ?? tabs[0].id,
+            hasRestoredTabs: hasRestoredTabs,
+        )
         if let adoption {
             // Written under this session *before* the orphan's keys go: a
             // kill between the two — the app swiped away before the first
@@ -524,7 +577,9 @@ final class BrowserTabStore {
     /// for a scroll position it cannot see would be a notification per scroll.
     private func save(notify: Bool = true) {
         let state = loaded
-        defaults.set(try? JSONEncoder().encode(state.tabs), forKey: Key.of(Key.tabs, sessionIdentifier))
+        let local = FileSession.shared.local
+        let stored = state.tabs.compactMap { $0.mappingPaths { local.storedNavigationPath($0) } }
+        defaults.set(try? JSONEncoder().encode(stored), forKey: Key.of(Key.tabs, sessionIdentifier))
         defaults.set(state.currentID.uuidString, forKey: Key.of(Key.current, sessionIdentifier))
         defaults.set(Date().timeIntervalSinceReferenceDate, forKey: Key.of(Key.written, sessionIdentifier))
         if notify {

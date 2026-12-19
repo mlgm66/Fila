@@ -1,0 +1,5 @@
+"menu.item_title.replace" = "Substituir";
+"undo.action_name.move_lines_down" = "Mover linhas para baixo";
+"undo.action_name.move_lines_up" = "Mover linhas para cima";
+"undo.action_name.replace_all" = "Substituir tudo";
+"undo.action_name.typing" = "Digitação";

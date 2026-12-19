@@ -1,4 +1,6 @@
+import Darwin
 import FilaBackendUI
+import FilaClient
 import FilaFileOps
 import FilaLog
 import FilaProtocol
@@ -9,6 +11,20 @@ import UniformTypeIdentifiers
 /// before its temporary URL expires. Only regular files are accepted;
 /// publication is the caller's, through `FileDelivery`.
 enum FileImport {
+    final class Source {
+        let url: URL
+        private let scoped: Bool
+
+        init(_ url: URL) {
+            self.url = url
+            scoped = url.startAccessingSecurityScopedResource()
+        }
+
+        deinit {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+    }
+
     static func document(_ source: URL, into directory: URL) async throws -> URL {
         try await Task.detached {
             let accessed = source.startAccessingSecurityScopedResource()
@@ -88,5 +104,41 @@ enum FileImport {
         // has no second chance and no trace anywhere else.
         FilaLog.info("imported \(name) into the workspace")
         return target
+    }
+}
+
+extension FileSession {
+    func validatedImportDirectory(_ path: String) async throws -> String {
+        let hello = await ready()
+        let resolved = try await perform(retryOnDisconnect: true) { link in
+            try await link.details(of: path == "/" ? path : path + "/.")
+        }
+        guard resolved.node.kind == .directory else { throw FilaFailure(errno: ENOTDIR, path: path) }
+        if !hello.isPrivileged, access(resolved.path, W_OK | X_OK) != 0 {
+            throw FilaFailure(errno: errno, path: path)
+        }
+        if case .local(.container) = hello.backend {
+            let root = try FilaPath.resolve(local.rootPath)
+            guard resolved.path == root || FilaGuard.isAncestor(root, of: resolved.path) else {
+                throw FilaFailure(errno: EACCES, path: path)
+            }
+        }
+        guard !FileActions.isTrashDestination(resolved.path) else {
+            throw FilaFailure(errno: EACCES, path: path)
+        }
+        let volume = try await perform(retryOnDisconnect: true) { try await $0.volumeInfo(for: resolved.path) }
+        guard !volume.isReadOnly else { throw FilaFailure(errno: EROFS, path: path) }
+        return resolved.path
+    }
+
+    func importDirectory(_ preferred: String) async throws -> String {
+        do {
+            return try await validatedImportDirectory(preferred)
+        } catch let failure as FilaFailure where failure.systemError == ENOENT && preferred == local.documentsPath {
+            do {
+                try await perform { try await $0.create(.directory, at: preferred) }
+            } catch let collision as FilaFailure where collision.systemError == EEXIST {}
+            return try await validatedImportDirectory(preferred)
+        }
     }
 }

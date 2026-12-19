@@ -10,32 +10,13 @@ import UIKit
 /// They were two pushed screens with four rows between them, which is a
 /// hierarchy the settings did not earn.
 ///
-/// Presets stay in the list when disabled so they can be reordered and enabled
-/// again.
 final class GeneralSettingsViewController: UITableViewController {
-    private enum Section: Int, CaseIterable { case browsing, fileOperations, scripts, presets }
+    private enum Section: Int, CaseIterable { case browsing, fileOperations, scripts }
     private enum BrowsingRow: Int, CaseIterable { case launchLocation, showsHidden, recordsRecents }
+    private enum FileOperationRow: Int, CaseIterable { case trash, importDirectory }
 
     private let preferences = AppPreferences.shared
     private let session = FileSession.shared
-    private var presets = GeneralSettingsViewController.offeredPresets()
-
-    /// The presets this launch can show at all, in the user's order. A
-    /// catalogue preset needs its module — a copy without Applications has
-    /// no row to hide — and a local preset needs a place this root offers:
-    /// a sandboxed container has no bootstrap and no trash of this kind.
-    /// Hidden presets stay so they can be turned back on; absent ones are
-    /// not listed, and their saved order is kept for a launch that has them.
-    private static func offeredPresets() -> [LocalPreset] {
-        let local = FileSession.shared.local
-        return local.orderedPresets.filter { preset in
-            switch preset {
-            case .applications: BackendComposition.registry.backend(.applications) != nil
-            case .music: BackendComposition.registry.backend(.musicLibrary) != nil
-            default: local.offersPreset(preset)
-            }
-        }
-    }
 
     init() {
         super.init(style: .insetGrouped)
@@ -61,7 +42,6 @@ final class GeneralSettingsViewController: UITableViewController {
             $0.allowsSelection = false
             $0.contentInset.bottom = FilaUI.Spacing.settingsTail
         }
-        setEditing(true, animated: false)
     }
 
     override func numberOfSections(in _: UITableView) -> Int {
@@ -71,7 +51,7 @@ final class GeneralSettingsViewController: UITableViewController {
     override func tableView(_: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch Section(rawValue: section) {
         case .browsing: BrowsingRow.allCases.count
-        case .presets: presets.count
+        case .fileOperations: FileOperationRow.allCases.count
         default: 1
         }
     }
@@ -81,7 +61,6 @@ final class GeneralSettingsViewController: UITableViewController {
         case .browsing: String(localized: "Browsing")
         case .fileOperations: String(localized: "File Operations")
         case .scripts: String(localized: "Scripts")
-        case .presets: String(localized: "Places")
         case nil: nil
         }
     }
@@ -99,8 +78,6 @@ final class GeneralSettingsViewController: UITableViewController {
                 )
         case .scripts:
             String(localized: "Fila finds the program a script needs if it isn't in the usual place. Turn this off to run scripts exactly as written.")
-        case .presets:
-            String(localized: "Drag to reorder. Turn off a place to hide it.")
         case nil: nil
         }
     }
@@ -112,20 +89,16 @@ final class GeneralSettingsViewController: UITableViewController {
         {
             return launchLocationCell(cell)
         }
+        if Section(rawValue: indexPath.section) == .fileOperations,
+           FileOperationRow(rawValue: indexPath.row) == .importDirectory
+        {
+            return importDirectoryCell(cell)
+        }
         let title: String
         let enabled: Bool
         let update: (Bool) -> Void
         var available = true
         switch Section(rawValue: indexPath.section) {
-        case .presets:
-            let preset = presets[indexPath.row]
-            title = name(of: preset)
-            enabled = session.local.isPresetEnabled(preset)
-            update = { [session] enabled in
-                do { try session.local.setPreset(preset, enabled: enabled) }
-                catch { FilaLog.error("preset not saved: \(error)") }
-            }
-            cell.showsReorderControl = true
         case .fileOperations:
             title = String(localized: "Use Trash")
             // Shown off and fixed where there is no trash, without touching
@@ -150,21 +123,80 @@ final class GeneralSettingsViewController: UITableViewController {
         content.text = title
         content.textProperties.numberOfLines = 0
         cell.contentConfiguration = content
-        let toggle = UISwitch().then {
-            $0.isOn = enabled
-            $0.isEnabled = available
-            $0.accessibilityLabel = title
-        }
-        toggle.addAction(UIAction { [weak toggle] _ in
-            guard let toggle else { return }
-            update(toggle.isOn)
-            // Browsers are behind a modal and get no callback of their own,
-            // so the change has to be announced.
+        cell.accessoryView = UISwitch.filaToggle(isOn: enabled, isEnabled: available, label: title) { isOn in
+            update(isOn)
             NotificationCenter.default.post(name: .filaPreferencesChanged, object: nil)
-        }, for: .valueChanged)
-        cell.editingAccessoryView = toggle
-        cell.accessoryView = toggle
+        }
         return cell
+    }
+
+    private func importDirectoryCell(_ cell: UITableViewCell) -> UITableViewCell {
+        let title = String(localized: "Default Import Location")
+        let path = preferences.customImportDirectory ?? session.local.documentsPath
+        var content = cell.defaultContentConfiguration()
+        content.text = title
+        content.textProperties.numberOfLines = 0
+        cell.contentConfiguration = content
+        let name = path == "/" ? "/" : (path as NSString).lastPathComponent
+        let button = UIButton(type: .system).then {
+            $0.setTitle(name, for: .normal)
+            $0.titleLabel?.font = .preferredFont(forTextStyle: .body)
+            $0.titleLabel?.adjustsFontForContentSizeCategory = true
+            $0.titleLabel?.lineBreakMode = .byTruncatingTail
+            $0.accessibilityLabel = title
+            $0.accessibilityValue = path
+            $0.showsMenuAsPrimaryAction = true
+        }
+        button.menu = UIMenu(children: [
+            UIAction(title: String(localized: "Choose Folder"), image: UIImage(systemName: "folder")) { [weak self] _ in
+                self?.chooseImportDirectory()
+            },
+            UIAction(
+                title: String(localized: "Restore Default"),
+                image: UIImage(systemName: "arrow.counterclockwise"),
+                attributes: preferences.customImportDirectory == nil ? .disabled : [],
+            ) { [weak self] _ in self?.setImportDirectory(nil) },
+        ])
+        button.sizeToFit()
+        button.frame.size.width = min(button.frame.width, tableView.bounds.width / 3)
+        cell.editingAccessoryView = button
+        cell.accessoryView = button
+        return cell
+    }
+
+    private func chooseImportDirectory() {
+        Task { [weak self, session, preferences] in
+            await session.ready()
+            let documents = session.local.documentsPath
+            let saved = preferences.customImportDirectory ?? documents
+            let start = (try? await session.validatedImportDirectory(saved)) ?? documents
+            guard let self, viewIfLoaded?.window != nil, presentedViewController == nil else { return }
+            let picker = SaveDestinationViewController(
+                directory: URL(fileURLWithPath: start, isDirectory: true),
+                choosesFolder: true,
+                link: session.link,
+            ) { [weak self] folder in
+                Task { await self?.saveImportDirectory(folder.path) }
+            }
+            presentAsSheet(UINavigationController(rootViewController: picker))
+        }
+    }
+
+    private func saveImportDirectory(_ path: String) async {
+        do {
+            _ = try await session.validatedImportDirectory(path)
+            setImportDirectory(path)
+        } catch {
+            presentMessage(
+                String(localized: "Import Location Unavailable"),
+                message: FailureMessage.text(for: error, whileWriting: true),
+            )
+        }
+    }
+
+    private func setImportDirectory(_ path: String?) {
+        preferences.customImportDirectory = path
+        tableView.reloadWithAnimation()
     }
 
     /// A pull-down button rather than a pushed list of radio rows. The three
@@ -221,66 +253,4 @@ final class GeneralSettingsViewController: UITableViewController {
         }
     }
 
-    override func tableView(
-        _: UITableView,
-        editingStyleForRowAt _: IndexPath,
-    ) -> UITableViewCell.EditingStyle {
-        .none
-    }
-
-    override func tableView(
-        _: UITableView,
-        shouldIndentWhileEditingRowAt _: IndexPath,
-    ) -> Bool {
-        false
-    }
-
-    override func tableView(_: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool {
-        indexPath.section == Section.presets.rawValue
-    }
-
-    override func tableView(
-        _: UITableView,
-        targetIndexPathForMoveFromRowAt source: IndexPath,
-        toProposedIndexPath proposed: IndexPath,
-    ) -> IndexPath {
-        guard proposed.section == source.section else {
-            return IndexPath(row: proposed.section < source.section ? 0 : presets.count - 1, section: source.section)
-        }
-        return proposed
-    }
-
-    override func tableView(_: UITableView, moveRowAt source: IndexPath, to destination: IndexPath) {
-        let preset = presets.remove(at: source.row)
-        presets.insert(preset, at: destination.row)
-        // The list shows only what this launch offers; the saved order
-        // covers every preset. The shown ones take their new order in the
-        // slots they already occupy, and an absent preset keeps its place
-        // for the launch that has it.
-        var order = session.local.orderedPresets
-        var moved = presets.makeIterator()
-        for index in order.indices where presets.contains(order[index]) {
-            guard let next = moved.next() else { break }
-            order[index] = next
-        }
-        do { try session.local.setPresetOrder(order) }
-        catch { FilaLog.error("preset order not saved: \(error)") }
-    }
-
-    private func name(of preset: LocalPreset) -> String {
-        switch preset {
-        case .root:
-            if case .local(.container) = FileSession.shared.hello?.backend {
-                return String(localized: "Home")
-            }
-            return String(localized: "Root")
-        case .bootstrap: return String(localized: "Bootstrap")
-        case .applications: return String(localized: "Applications")
-        case .mobile: return String(localized: "Mobile")
-        case .pictures: return String(localized: "Pictures")
-        case .music: return String(localized: "Music")
-        case .inbox: return String(localized: "Inbox")
-        case .trash: return String(localized: "Trash")
-        }
-    }
 }

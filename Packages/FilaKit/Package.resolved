@@ -1,5 +1,5 @@
 {
-  "originHash" : "1da3e20c15fd131584043bd79ba11921a3e0bbddfbfe6f28c2ff533ec32489c0",
+  "originHash" : "19181fc287c4359b06dd8fd67aa1c6bd4a82317b247b0cb7d71d023ddba67943",
   "pins" : [
     {
       "identity" : "libarchive.xcframework",
@@ -143,6 +143,15 @@
       "state" : {
         "revision" : "869129b7bf4ecc57b97d0193ad29690ca2134750",
         "version" : "1.8.1"
+      }
+    },
+    {
+      "identity" : "swiftdraw",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swhitty/SwiftDraw.git",
+      "state" : {
+        "revision" : "184372f0b9ca3f2b416e51e869ca93cfaed5c8a9",
+        "version" : "0.30.0"
       }
     },
     {

@@ -1,0 +1,5 @@
+"menu.item_title.replace" = "대치";
+"undo.action_name.move_lines_down" = "줄 아래로 이동";
+"undo.action_name.move_lines_up" = "줄 위로 이동";
+"undo.action_name.replace_all" = "모두 대치";
+"undo.action_name.typing" = "입력";

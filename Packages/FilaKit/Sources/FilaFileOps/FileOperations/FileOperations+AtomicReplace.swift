@@ -18,7 +18,13 @@ public extension FileOperations {
     /// node the guard protects is a directory, so a replace of one is not a
     /// save the user meant to force — it is a client bug, and there is nothing
     /// to release.
-    func replaceItem(at target: String, withTemporary temporary: String, permissions: mode_t? = nil) throws {
+    @discardableResult
+    func replaceItem(
+        at target: String,
+        withTemporary temporary: String,
+        permissions: mode_t? = nil,
+        keepingBackupOf expected: FileVersion? = nil,
+    ) throws -> FileReplacement? {
         let destination = try resolveForDestruction(target)
         // The temporary is *moved away* by the rename below, which is the act
         // the guard exists to forbid — and every protected node has an
@@ -56,6 +62,14 @@ public extension FileOperations {
             throw FilaFailure(errno: errno, path: destination)
         }
         let original = exists ? found : nil
+        if let expected {
+            guard let original, original.st_mode & S_IFMT == S_IFREG, FileVersion(original) == expected else {
+                throw FilaFailure(errno: ESTALE, path: destination)
+            }
+            guard staged.st_nlink == 1, staged.st_dev != original.st_dev || staged.st_ino != original.st_ino else {
+                throw FilaFailure(errno: EINVAL, path: source)
+            }
+        }
         if let original {
             // A directory at the name cannot be published over, and the
             // metadata copy below reaches that fact first: `copyfile(3)` from
@@ -83,6 +97,11 @@ public extension FileOperations {
             let existing = openat(directory, destinationName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard existing >= 0 else { throw FilaFailure(errno: errno, path: destination) }
             defer { close(existing) }
+            if let expected {
+                var opened = stat()
+                try filaCheck(destination) { fstat(existing, &opened) }
+                guard FileVersion(opened) == expected else { throw FilaFailure(errno: ESTALE, path: destination) }
+            }
             try filaCheck(destination) {
                 fcopyfile(existing, descriptor, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR))
             }
@@ -115,6 +134,12 @@ public extension FileOperations {
                 throw FilaFailure(errno: errno, path: source)
             }
         }
+        if let expected, let original {
+            return try filaPublishKeepingBackup(
+                in: directory, source: source, destination: destination,
+                stagedDescriptor: descriptor, expected: expected, flags: original.st_flags,
+            )
+        }
         try filaCheck(destination) { renameat(directory, sourceName, directory, destinationName) }
 
         // BSD flags go on afterwards, to the file at its new name: `uchg` on
@@ -124,5 +149,58 @@ public extension FileOperations {
         if let original, original.st_flags != 0 {
             try filaCheck(destination) { fchflags(descriptor, original.st_flags) }
         }
+        return nil
     }
+}
+
+private func filaPublishKeepingBackup(
+    in directory: Int32, source: String, destination: String,
+    stagedDescriptor: Int32, expected: FileVersion, flags: UInt32,
+) throws -> FileReplacement {
+    let sourceName = FilaPath.name(of: source)
+    let targetName = FilaPath.name(of: destination)
+    var staged = stat()
+    var current = stat()
+    try filaCheck(source) { fstat(stagedDescriptor, &staged) }
+    try filaCheck(source) { fstatat(directory, sourceName, &current, AT_SYMLINK_NOFOLLOW) }
+    let newVersion = FileVersion(staged)
+    guard FileVersion(current) == newVersion, newVersion != expected else {
+        throw FilaFailure(errno: ESTALE, path: source)
+    }
+    guard fstatat(directory, targetName, &current, AT_SYMLINK_NOFOLLOW) == 0, FileVersion(current) == expected else {
+        throw FilaFailure(errno: ESTALE, path: destination)
+    }
+
+    let swap = UInt32(RENAME_SWAP)
+    try filaCheck(destination) { renameatx_np(directory, sourceName, directory, targetName, swap) }
+
+    // 交换后，暂存名可能持有外部写入的文件，后续路径都保留该文件。
+    let displacedMatches = fstatat(directory, sourceName, &current, AT_SYMLINK_NOFOLLOW) == 0
+        && expected.matchesAfterRename(current)
+    let installedMatches = fstatat(directory, targetName, &current, AT_SYMLINK_NOFOLLOW) == 0
+        && newVersion.matchesAfterRename(current)
+    let error: Int32
+    if !displacedMatches || !installedMatches {
+        error = ESTALE
+    } else if flags != 0, fchflags(stagedDescriptor, flags) != 0 {
+        error = errno
+    } else {
+        error = 0
+    }
+    if error != 0 {
+        // 已确认目标仍是本次写入时才尝试还原；交换保留两边的文件。
+        if installedMatches {
+            _ = renameatx_np(directory, sourceName, directory, targetName, swap)
+        }
+        return FileReplacement(preservedPath: source, systemError: error)
+    }
+
+    for index in 1 ... 1000 {
+        let backup = filaBackupName(targetName, index: index)
+        if renameatx_np(directory, sourceName, directory, backup, UInt32(RENAME_EXCL)) == 0 {
+            return FileReplacement(preservedPath: (FilaPath.directory(of: destination) as NSString).appendingPathComponent(backup), systemError: 0)
+        }
+        if errno != EEXIST { break }
+    }
+    return FileReplacement(preservedPath: source, systemError: 0)
 }

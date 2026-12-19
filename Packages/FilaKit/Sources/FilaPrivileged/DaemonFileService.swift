@@ -16,7 +16,7 @@ import XPC
 /// The class is a reference type because it owns a connection; it is safe from
 /// any thread because everything it mutates is behind `stateLock`.
 final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "wiki.qaq.fila.client", qos: .userInitiated)
+    let queue = DispatchQueue(label: "wiki.qaq.fila.client", qos: .userInitiated)
     private let stateLock = NSLock()
     private var connection: xpc_connection_t?
     /// Counts the links built, so a reply can name the one it was sent on
@@ -30,18 +30,13 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
     /// starts reading the streams before either service has been chosen.
     private let streams: FileEventStreams
 
-    var jobEvents: AsyncStream<JobUpdate> {
+    var jobEvents: JobUpdates {
         streams.jobEvents
     }
 
     var searchResults: AsyncStream<SearchUpdate> {
         streams.searchResults
     }
-
-    /// Called when the connection goes away. Set once, before the first
-    /// request; it fires on the connection's own queue and may fire more than
-    /// once for a single disconnection, so whatever it does must be idempotent.
-    var onLinkLost: (@Sendable () -> Void)?
 
     init(streams: FileEventStreams) {
         self.streams = streams
@@ -150,6 +145,23 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
         }
     }
 
+    func replaceItemWithBackup(
+        at target: String, withTemporary temporary: String, expecting version: FileVersion,
+    ) async throws -> FileReplacement {
+        let reply = try await send(.replaceItemWithBackup) { request in
+            xpc_dictionary_set_string(request, FilaWireKey.path, temporary)
+            xpc_dictionary_set_string(request, FilaWireKey.destination, target)
+            xpc_dictionary_set_value(request, FilaWireKey.expectedVersion, version.encoded())
+        }
+        guard let path = xpc_dictionary_get_string(reply, FilaWireKey.path) else {
+            throw FilaFailure(errno: ECONNRESET, path: temporary)
+        }
+        return FileReplacement(
+            preservedPath: String(cString: path),
+            systemError: Int32(clamping: xpc_dictionary_get_int64(reply, FilaWireKey.errno)),
+        )
+    }
+
     func mountPoints() async throws -> [MountPoint] {
         let reply = try await send(.mountPoints) { _ in }
         guard let values = xpc_dictionary_get_value(reply, FilaWireKey.mounts),
@@ -193,17 +205,24 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
         return Data(bytes: bytes, count: length)
     }
 
-    func startJob(_ job: JobRequest) async throws -> UInt64 {
-        let reply = try await send(.startJob) { request in
-            job.encode(into: request)
-        }
-        return xpc_dictionary_get_uint64(reply, FilaWireKey.jobIdentifier)
+    func startJob(_ job: JobRequest) async throws -> LocalJobID {
+        let link = try activeConnection()
+        let reply = try await send(.startJob, on: link) { job.encode(into: $0) }
+        return LocalJobID(xpc_dictionary_get_uint64(reply, FilaWireKey.jobIdentifier), generation: link.generation)
     }
 
-    func cancelJob(_ identifier: UInt64) async throws {
-        _ = try await send(.cancelJob) { request in
-            xpc_dictionary_set_uint64(request, FilaWireKey.jobIdentifier, identifier)
+    func cancelJob(_ identifier: LocalJobID) async throws {
+        guard let link = currentConnection(for: identifier.generation) else { return }
+        _ = try await send(.cancelJob, on: link) { request in
+            xpc_dictionary_set_uint64(request, FilaWireKey.jobIdentifier, identifier.number)
         }
+    }
+
+    private func currentConnection(for generation: UInt64) -> (connection: xpc_connection_t, generation: UInt64)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard generation == connectionGeneration, let connection else { return nil }
+        return (connection, generation)
     }
 
     func fetchLog(
@@ -240,57 +259,21 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
         stateLock.unlock()
     }
 
-    /// Drop whatever link is current — for the end of the process. A request
-    /// whose reply reports its link dead drops that link alone, through
-    /// `invalidate(generation:)`; this one would also take a replacement
-    /// another request had just built.
     func invalidate() {
+        invalidate(generation: nil)
+    }
+
+    func invalidate(generation stale: UInt64?) {
         stateLock.lock()
-        let existing = connection
+        guard let existing = connection, stale == nil || stale == connectionGeneration else {
+            stateLock.unlock()
+            return
+        }
+        let generation = connectionGeneration
         connection = nil
         stateLock.unlock()
-        guard let existing else { return }
         xpc_connection_cancel(existing)
-    }
-
-    /// Drop the link `generation` names, and only that one.
-    ///
-    /// For a reply that came back as a connection error. Every request still
-    /// in flight on a link that died gets one of those, each in its own block,
-    /// and a request from another thread may have built the replacement link
-    /// in between. Cancelling whatever is current would cancel that one — and
-    /// the daemon cancels every job a peer started when its connection goes,
-    /// so a paste started on the new link would stop part-way.
-    ///
-    /// The link this retires is reported lost here, while nothing has
-    /// replaced it yet: the reply proves it dead, so its jobs died with it,
-    /// and the event its own cancellation produces may arrive after a
-    /// replacement exists, when `isNewest` no longer lets it be reported.
-    func invalidate(generation stale: UInt64) {
-        stateLock.lock()
-        let existing = connectionGeneration == stale ? connection : nil
-        stateLock.unlock()
-        guard let existing else { return }
-        // Reported before the link is cleared: no replacement can be built
-        // until the loss is on its way.
-        onLinkLost?()
-        stateLock.lock()
-        let retires = connectionGeneration == stale && connection === existing
-        if retires {
-            connection = nil
-        }
-        stateLock.unlock()
-        guard retires else { return }
-        xpc_connection_cancel(existing)
-    }
-
-    /// Whether `generation` is the newest link built. Only that link's end
-    /// is news: an older one was retired by `invalidate`, which reported it
-    /// then, and its late events must not end jobs running on its successor.
-    func isNewest(_ generation: UInt64) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return connectionGeneration == generation
+        streams.yield(.disconnected(generation))
     }
 
     // MARK: - Transport
@@ -303,6 +286,7 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
     /// refuse.
     func send(
         _ operation: FilaOperation,
+        on link: (connection: xpc_connection_t, generation: UInt64)? = nil,
         fill: (xpc_object_t) -> Void,
     ) async throws -> xpc_object_t {
         let request = xpc_dictionary_create(nil, nil, 0)
@@ -319,7 +303,7 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
             FilaLog.verbose("→ \(operation.name) \(FilaLog.requestPath(request))")
         }
 
-        let (connection, generation) = try activeConnection()
+        let (connection, generation) = try link ?? activeConnection()
         let reply: xpc_object_t = try await withCheckedThrowingContinuation { continuation in
             xpc_connection_send_message_with_reply(connection, request, queue) { reply in
                 if xpc_get_type(reply) == FilaXPC.typeDictionary {
@@ -371,24 +355,13 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
         xpc_connection_set_event_handler(created) { [weak self] message in
             guard let self else { return }
             if let update = JobEvent.decode(message) {
-                streams.yield(JobUpdate(identifier: update.jobIdentifier, event: update.event))
+                streams.yield(.event(LocalJobID(update.jobIdentifier, generation: generation), update.event))
             } else if let result = SearchBatch.decode(message) {
-                streams.yield(SearchUpdate(identifier: result.jobIdentifier, batch: result.batch))
+                streams.yield(SearchUpdate(identifier: LocalJobID(result.jobIdentifier, generation: generation), batch: result.batch))
             } else if message === FilaXPC.errorConnectionInterrupted
                 || message === FilaXPC.errorConnectionInvalid
             {
-                // Not a delivery problem to retry. The daemon cancels every job
-                // a peer started when that peer disconnects, so by the time
-                // this fires those jobs are already over and nothing will ever
-                // arrive on `events` to say so. Without telling somebody, a
-                // copy that died with the connection sits on screen at 40%
-                // forever and anything awaiting it waits forever with it.
-                // Only the newest link's, though: a retired one was reported
-                // when it was retired, and its own invalid event may arrive
-                // after the replacement has jobs of its own.
-                if isNewest(generation) {
-                    onLinkLost?()
-                }
+                invalidate(generation: generation)
             }
         }
         xpc_connection_activate(created)

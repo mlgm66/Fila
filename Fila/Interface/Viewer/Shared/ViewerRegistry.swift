@@ -12,27 +12,27 @@ import UIKit
 /// The browser knows this one function and nothing else about viewers, so
 /// adding a format is adding a file here — never a change to the list. That is
 /// the whole reason the registry exists rather than a `switch` in the browser.
+@MainActor
 enum ViewerRegistry {
-    /// The viewer for a file, or nil when there is nothing to open — a
-    /// directory, a socket, a device node. Nil is meant to be rare: `FileFormat`
-    /// has no "unknown" case because the hex viewer is the floor and every file
-    /// has one.
-    ///
-    /// Prepare the selected viewer and its navigation items before the caller
-    /// pushes it. Format detection must not add editor buttons mid-transition.
-    ///
-    /// A gallery is the folder's other images; only the image viewer reads it.
-    @MainActor
-    static func makeViewer(
+    enum Opening {
+        case viewer(UIViewController)
+        case extractArchive
+        case unsupported
+    }
+
+    static func prepareOpening(
         for details: FileDetails,
         link: any LocalFileAccess,
-        gallery: ImageGallery? = nil,
-    ) async -> UIViewController? {
+        gallery: ImageGallery?,
+        snapshot: StagedViewerFile?,
+        allowsArchiveExtraction: Bool,
+    ) async -> Opening {
         let kind = details.node.kind == .symbolicLink ? details.node.link?.resolvedKind : details.node.kind
-        guard kind == .regular else { return nil }
-        let viewer = ViewerContainerViewController(details: details, link: link, gallery: gallery)
-        await viewer.prepare()
-        return viewer
+        guard kind == .regular else { return .unsupported }
+        let viewer = ViewerContainerViewController(details: details, link: link, gallery: gallery, snapshot: snapshot)
+        let allowsExtraction = allowsArchiveExtraction && snapshot == nil
+            && AppPreferences.shared.archiveTapAction == .extract && FileActions.canExtractOnTap(details.node.name)
+        return await viewer.prepare(allowsExtraction: allowsExtraction)
     }
 
     /// The format-to-viewer table. The only place the mapping is written down.
@@ -42,33 +42,71 @@ enum ViewerRegistry {
         file: DescriptorFile,
         link: any LocalFileAccess,
         gallery: ImageGallery?,
-    ) -> UIViewController {
-        switch format {
+        snapshot: StagedViewerFile?,
+    ) async throws -> UIViewController {
+        let canWrite = snapshot == nil
+        return switch format {
         case .propertyList:
-            PropertyListEditorViewController(details: details, file: file, link: link)
+            PropertyListEditorViewController(details: details, file: file, link: link, canWrite: canWrite)
         case .machO:
             MachOInspectorViewController(details: details, file: file, link: link)
         case .archive:
-            ArchiveBrowserViewController(details: details, file: file, link: link)
+            ArchiveBrowserViewController(details: details, link: link, snapshot: snapshot)
+        case .assetCatalog:
+#if FILA_FULL
+            try await catalogViewer(file, title: details.node.name)
+#else
+            HexViewerViewController(details: details, file: file, link: link, canWrite: canWrite)
+#endif
         case .image:
             ImageViewerViewController(details: details, file: file, gallery: gallery)
         case .audio:
-            MediaPlayerViewController(details: details, file: file, isAudio: true)
+            MediaPlayerViewController(details: details, file: file, isVideo: false, includeFolder: snapshot == nil)
         case .video:
-            MediaPlayerViewController(details: details, file: file, isAudio: false)
+            MediaPlayerViewController(details: details, file: file, isVideo: true)
         case .pdf:
             PDFViewerViewController(details: details, file: file)
         case .document:
             DocumentViewerViewController(details: details, file: file)
+        case .font:
+            FontViewerViewController(file: file, name: (details.path as NSString).lastPathComponent)
+        case .html:
+            TextPreviewViewController(title: (details.path as NSString).lastPathComponent, source: .file(file), format: .html)
+        case .records:
+            TextPreviewViewController(
+                title: (details.path as NSString).lastPathComponent, source: .file(file),
+                format: TextPreview(recordFileName: details.path),
+            )
         case .text:
-            TextViewerViewController(details: details, file: file, link: link)
-        // A SQLite browser is a viewer several times the size of the others and
-        // is deliberately deferred; until it exists the file is bytes, and bytes
-        // have a viewer.
-        case .sqlite, .binary:
-            HexViewerViewController(details: details, file: file)
+            TextViewerViewController(details: details, file: file, link: link, canWrite: canWrite)
+        case .sqlite:
+            SQLiteViewerViewController(details: details, file: file, link: link, isSourceCopy: snapshot != nil)
+        case .binary:
+            HexViewerViewController(details: details, file: file, link: link, canWrite: canWrite)
         }
     }
+
+#if FILA_FULL
+    private static func catalogViewer(_ file: DescriptorFile, title: String) async throws -> ImageViewerViewController {
+        let catalog = try await AssetCatalogPreview.open(file)
+        let first = try await catalog.firstImage()
+        let entries = catalog.entries
+        let entry = entries[first.index]
+        let current = ImagePageViewController(index: first.index, name: entry.name, size: entry.size, image: first.image)
+        let overview = ImageOverview(title: title, count: entries.count, showsDimensions: true) { index in
+            let entry = entries[index]
+            return ImageOverview.Item(name: entry.name, size: entry.size, fileIcon: nil)
+        } thumbnail: { index in
+            await catalog.thumbnail(entries[index])
+        }
+        return ImageViewerViewController(current: current, overview: overview) { index in
+            let entry = entries[index]
+            return ImagePageViewController(index: index, name: entry.name, size: entry.size) {
+                await catalog.image(entry)
+            }
+        }
+    }
+#endif
 }
 
 /// Opens the file once, detects what it is, and hosts the viewer that resulted.
@@ -78,10 +116,7 @@ enum ViewerRegistry {
 /// and opening in another would mean two `open(2)`s per tap, and on a device
 /// each one is a round trip to a daemon that may still be launching.
 final class ViewerContainerViewController: TabContentViewController {
-    /// Menu entries a child folds into the screen's one menu, above "Open As".
-    /// A child sets this rather than adding a second menu button beside this
-    /// one: two ellipses in one navigation bar is how a screen ends up with the
-    /// same action in two places.
+    /// 预览器自己的操作放在更多菜单中。
     var childMenuElements: [UIMenuElement] = []
     /// Editors request a visible presenter only when a save/discard prompt is
     /// needed. Closing a clean background tab never needs to display its page.
@@ -92,40 +127,32 @@ final class ViewerContainerViewController: TabContentViewController {
     private var details: FileDetails
     private let link: any LocalFileAccess
     private var gallery: ImageGallery?
-    /// Shown until the child is embedded or the open fails, which are the only
-    /// two ways `load()` ends.
-    private lazy var status = StatusView(content: .loading(
-        String(localized: "Opening…"),
-        detail: fileName + " · " + FilePresentation.byteLabel(details.node.size),
-    ))
+    private let snapshot: StagedViewerFile?
     private var child: UIViewController?
     private var detectedFormat: FileFormat?
+    private var imageFormat: FileFormat = .image
     /// What the bytes alone say, without the name — the archive browser for a
     /// ZIP, hex for an OLE compound file, text for RTF. A document opens in
-    /// it when it is empty or too large; one WebKit declines does not.
+    /// it when it is empty or too large.
     private var contentFormat: FileFormat = .binary
     private lazy var menuItem: UIBarButtonItem = {
         let item = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: UIMenu())
         item.accessibilityLabel = String(localized: "More")
         return item
     }()
-
     private var fileName: String {
         (details.path as NSString).lastPathComponent
     }
 
-    init(details: FileDetails, link: any LocalFileAccess, gallery: ImageGallery? = nil) {
+    init(details: FileDetails, link: any LocalFileAccess, gallery: ImageGallery?, snapshot: StagedViewerFile?) {
         self.details = details
         self.link = link
         self.gallery = gallery
+        self.snapshot = snapshot
         super.init(nibName: nil, bundle: nil)
         title = fileName
         trailingNavigationItems = [menuItem]
-        menuItem.isEnabled = false
-        // The file's folder, then the file: a crumb on the folder goes back
-        // to its browser. A snapshot of a remote file is given its share's
-        // decoration by the shell instead, once it is on screen.
-        decorationSource = LocalPathDecoration(path: details.path, icon: FilePresentation.image(for: details.node))
+        setMenusEnabled(false)
     }
 
     @available(*, unavailable)
@@ -136,20 +163,20 @@ final class ViewerContainerViewController: TabContentViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-
-        view.addSubview(status)
-        status.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
     }
 
-    fileprivate func prepare() async {
-        loadViewIfNeeded()
+    fileprivate func prepare(allowsExtraction: Bool) async -> ViewerRegistry.Opening {
         do {
             let file = try await DescriptorFile.open(details.path, link: link)
             let head = try file.read(at: 0, count: FileFormat.detectionByteCount)
-            var format = FileFormat.detect(head: head, name: fileName)
+            let automaticFormat = FileFormat.detect(head: head, name: fileName)
             contentFormat = FileFormat.detect(head: head, name: "")
+            var format = AppPreferences.shared.associatedFormat(for: fileName) ?? automaticFormat
+            if allowsExtraction, format == .archive, automaticFormat == .archive,
+               await isArchive(file)
+            {
+                return .extractArchive
+            }
             // A document with nothing in it, or too much to draw, opens as its
             // bytes: an empty `.rtf` is a text file to write in, and a 300 MB
             // `.docx` browses as the archive it is.
@@ -158,16 +185,38 @@ final class ViewerContainerViewController: TabContentViewController {
             {
                 format = contentFormat
             }
+#if FILA_FULL
+            if automaticFormat == .assetCatalog || format == .assetCatalog { imageFormat = .assetCatalog }
+#else
+            if format == .assetCatalog { format = .binary }
+#endif
             // Detection is a guess from the first bytes and it will eventually
             // be wrong on a jailbroken filesystem. The line says which guess it
             // made, which is the difference between "the editor is broken" and
             // "that plist is not a plist".
             FilaLog.info("open \(details.path) as \(format) (\(details.node.size) bytes)")
-            try present(format: format, file: file)
+            try await present(format: format, file: file)
         } catch {
             FilaLog.warning("open \(details.path) failed: \(Self.describe(error))")
             present(failure: error)
         }
+        return .viewer(self)
+    }
+
+    private func isArchive(_ file: DescriptorFile) async -> Bool {
+        if contentFormat == .archive { return true }
+        guard let descriptor = try? file.duplicate() else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            defer { Darwin.close(descriptor) }
+            do {
+                let reader = try ArchiveReader(descriptor: descriptor)
+                return try reader.next() != nil
+            } catch FormatFailure.wrongPassword {
+                return true
+            } catch {
+                return false
+            }
+        }.value
     }
 
     /// A `FilaFailure` in the log's own words, anything else as itself.
@@ -175,16 +224,25 @@ final class ViewerContainerViewController: TabContentViewController {
         (error as? FilaFailure).map { FilaLog.describe($0) } ?? "\(error)"
     }
 
-    private func present(format: FileFormat, file: DescriptorFile) throws {
+    private func present(format: FileFormat, file: DescriptorFile) async throws {
         try PreviewLimits.validate(byteCount: file.byteCount, format: format)
+        let viewer = try await ViewerRegistry.viewer(
+            for: format, details: details, file: file, link: link, gallery: gallery, snapshot: snapshot,
+        )
+        if let imageViewer = viewer as? ImageViewerViewController {
+            await imageViewer.prepare()
+        } else if let preparable = viewer as? PreviewPreparing {
+            await preparable.prepare(within: preparable.preparationBudget)
+        }
+        try Task.checkCancellation()
         detectedFormat = format
         // Cleared before the child loads, because the child sets it while its
         // view is being made and clearing afterwards would wipe it.
         childMenuElements = []
         confirmReplacement = nil
-        embed(ViewerRegistry.viewer(for: format, details: details, file: file, link: link, gallery: gallery))
+        embed(viewer)
         refreshBarItems()
-        menuItem.isEnabled = true
+        setMenusEnabled(true)
     }
 
     private func present(failure: Error) {
@@ -211,12 +269,10 @@ final class ViewerContainerViewController: TabContentViewController {
         confirmReplacement = nil
         embed(failurePage)
         refreshBarItems()
-        menuItem.isEnabled = true
+        setMenusEnabled(true)
     }
 
     private func embed(_ controller: UIViewController) {
-        status.removeFromSuperview()
-
         if let child {
             child.willMove(toParent: nil)
             child.view.removeFromSuperview()
@@ -224,12 +280,8 @@ final class ViewerContainerViewController: TabContentViewController {
         }
 
         child = controller
-        addChild(controller)
-        view.addSubview(controller.view)
-        controller.view.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-        controller.didMove(toParent: self)
+        loadViewIfNeeded()
+        embedViewerChild(controller, in: view)
     }
 
     /// The child owns the screen's title, its buttons and its refusal to be
@@ -245,111 +297,133 @@ final class ViewerContainerViewController: TabContentViewController {
         let item = child?.navigationItem
         navigationItem.title = item?.title ?? fileName
         navigationItem.prompt = nil
-        trailingNavigationItems = ((child as? TabContentViewController)?.trailingNavigationItems ?? []) + [menuItem]
         navigationItem.hidesBackButton = item?.hidesBackButton ?? false
-        let leadingItems = item?.leftBarButtonItems ?? []
-        if let shell, shell.content.visibleTop === self {
-            // Compose the child's exit and shell controls in one assignment.
-            // Clearing first would remove the prepared Back during viewWillAppear.
-            shell.configureSidebarButton(for: self, leadingItems: leadingItems)
-        } else if (navigationItem.leftBarButtonItems ?? []) != leadingItems {
-            navigationItem.leftBarButtonItems = leadingItems.isEmpty ? nil : leadingItems
-        }
         navigationItem.scrollEdgeAppearance = item?.scrollEdgeAppearance
         isModalInPresentation = child?.isModalInPresentation ?? false
         navigationController?.isModalInPresentation = isModalInPresentation
 
-        var choices: [FileFormat] = [.text, .binary, .propertyList, .machO, .archive, .image]
-        // Only a name WebKit has a type for: the way back to the page after
-        // opening a `.docx` as an archive, or after it fell back to one.
-        if FileFormat.documentMIMEType(name: fileName) != nil {
-            choices.append(.document)
+        var choices: [FileFormat] = [.text, .binary, .propertyList, .machO, .archive, imageFormat]
+        let namedFormat = FileFormat.detect(name: fileName)
+        let compatible: [FileFormat] = [.document, .font, .html, .records, .sqlite, .pdf, .audio, .video]
+        for format in compatible where namedFormat == format || contentFormat == format || detectedFormat == format {
+            choices.append(format)
         }
         let openAs = UIMenu(
             title: String(localized: "Open As"),
             image: UIImage(systemName: "doc.text.magnifyingglass"),
             options: .singleSelection,
             children: choices.map { format in
-                UIAction(
-                    title: Self.name(of: format),
-                    state: format == detectedFormat ? .on : .off,
-                ) { [weak self] _ in self?.reopen(as: format) }
+                UIAction(title: format.menuName, state: format == detectedFormat ? .on : .off) { [weak self] _ in
+                    self?.reopen(as: format)
+                }
             },
         )
-        menuItem.menu = UIMenu(
-            children: fileMenuElements(presenting: self, additional: childMenuElements + [openAs]) + [settingsMenuElement],
-        )
+        menuItem.menu = UIMenu(children: viewerMoreElements(openAs: openAs))
+        refreshTitleMenu()
+        let primaryItem = (child as? TabContentViewController)?.trailingNavigationItems.first
+        trailingNavigationItems = [menuItem, primaryItem].compactMap(\.self)
+        let leadingItems = item?.leftBarButtonItems ?? []
+        if let shell, shell.content.visibleTop === self {
+            shell.configureSidebarButton(for: self, leadingItems: leadingItems)
+        } else if (navigationItem.leftBarButtonItems ?? []) != leadingItems {
+            navigationItem.leftBarButtonItems = leadingItems.isEmpty ? nil : leadingItems
+        }
     }
 
-    /// The image viewer swiped to another image in its gallery. The title, the
-    /// breadcrumb and the file menu move with it. Until that file's details
+    func followMusic(_ details: FileDetails) {
+        self.details = details
+        refreshBarItems()
+    }
+
+    /// The title and file menu follow the gallery. Until that file's details
     /// arrive — or if they never do — the menu stays off: everything in it
     /// acts on `details`, and that is still the image just left.
-    func follow(_ details: FileDetails?, galleryIndex: Int) {
-        guard var gallery, gallery.names.indices.contains(galleryIndex) else { return }
+    func follow(_ details: FileDetails?, galleryIndex: Int, contentFormat: FileFormat?) {
+        guard var gallery, gallery.entries.indices.contains(galleryIndex) else { return }
         gallery.index = galleryIndex
         self.gallery = gallery
         if let details {
             self.details = details
-            decorationSource = LocalPathDecoration(path: details.path, icon: FilePresentation.image(for: details.node))
-        } else {
-            decorationSource = LocalPathDecoration(path: gallery.path(at: galleryIndex), icon: nil)
         }
+        self.contentFormat = contentFormat ?? .binary
         title = child?.title ?? fileName
         refreshBarItems()
-        menuItem.isEnabled = details != nil
+        setMenusEnabled(details != nil)
     }
 
-    /// Nested editors and virtual archive directories use their real file's
-    /// container; a staged archive member must never borrow another file.
-    func fileMenuElements(presenting presenter: UIViewController, additional: [UIMenuElement] = []) -> [UIMenuElement] {
-        let directory = URL(fileURLWithPath: details.path).deletingLastPathComponent().path
-        let actions = FileActions(presenter: presenter, directory: directory) { [weak self, weak presenter] in
-            guard let self, let presenter, let navigation = navigationController,
-                  navigation.topViewController === presenter,
+    private func setMenusEnabled(_ enabled: Bool) {
+        menuItem.isEnabled = enabled
+        refreshTitleMenu()
+    }
+
+    private func refreshTitleMenu() {
+        let isEnabled = menuItem.isEnabled && viewIfLoaded?.isUserInteractionEnabled == true
+        if isEnabled {
+            navigationItem.setFileTitleMenu { [weak self] in
+                guard let self, menuItem.isEnabled, view.isUserInteractionEnabled else { return [] }
+                return titleMenuElements()
+            }
+        } else {
+            navigationItem.clearFileTitleMenu()
+        }
+    }
+
+    private func fileActions() -> FileActions {
+        let directory = (details.path as NSString).deletingLastPathComponent
+        return FileActions(presenter: self, directory: directory) { [weak self] in
+            guard let self, let navigation = navigationController,
+                  navigation.topViewController === self,
                   let index = navigation.viewControllers.firstIndex(where: { $0 === self }), index > 0 else { return }
             navigation.popToViewController(navigation.viewControllers[index - 1], animated: true)
         }
-        let confirmBlock: (@escaping () -> Void) -> Void = { [weak self, weak presenter] action in
-            guard let self, menuItem.isEnabled else { return }
-            let perform = { [weak self, weak presenter] in
-                guard let self, let presenter, let navigation = navigationController,
-                      navigation.topViewController === presenter else { return }
-                action()
-            }
-            if let confirm = confirmReplacement {
-                confirm({}, perform)
-            } else {
-                perform()
-            }
+    }
+
+    private func confirmFileAction(_ action: @escaping () -> Void) {
+        guard menuItem.isEnabled, view.isUserInteractionEnabled else { return }
+        let perform = { [weak self] in
+            guard let self, navigationController?.topViewController === self else { return }
+            action()
         }
-        return actions.menuElements(
+        if let confirmReplacement {
+            confirmReplacement({}, perform)
+        } else {
+            perform()
+        }
+    }
+
+    private func titleMenuElements() -> [UIMenuElement] {
+        let actions = fileActions()
+        if detectedFormat == .assetCatalog, let viewer = child as? ImageViewerViewController {
+            return viewer.catalogTitleMenu(actions: actions, path: details.path)
+        }
+        let mediaFormat: FileFormat? = contentFormat == .image ? .image : detectedFormat == .video ? .video : nil
+        if let snapshot {
+            let share = actions.shareAction { actions.share(snapshot) }
+            let save = actions.saveToPhotosAction(for: details.path, format: mediaFormat, snapshot: snapshot)
+            return [share, save].compactMap { $0 }
+        }
+        return actions.titleMenuElements(
             for: details.path,
-            node: details.node,
-            additional: additional,
-            groupsFileOperations: true,
-            // The archive browser offers its own, which can also take a selection.
-            offersExtraction: detectedFormat != .archive,
-            confirm: confirmBlock,
+            isFolder: false,
+            supportsSharing: details.node.isShareable,
+            mediaFormat: mediaFormat,
+            allowsMutation: !details.isDestructionProtected,
+            confirm: { [weak self] in self?.confirmFileAction($0) },
         )
     }
 
-    /// The document viewer's way out: WebKit declined the file or failed to
-    /// draw it. The screen says so and opens nothing else — a `.docx` shown
-    /// as the ZIP it is reads as Fila mistaking it for an archive. Open As
-    /// stays, for whoever does want the parts, and offers Document again.
-    ///
-    /// Only from the viewer on screen, and only while nothing else is being
-    /// opened: an Open As chosen during the conversion has already replaced
-    /// the document, and a failure page landing on top would hide it.
-    func documentViewerFailed(from viewer: UIViewController) {
-        guard child === viewer, detectedFormat == .document, menuItem.isEnabled else { return }
-        FilaLog.info("open \(details.path): WebKit could not display the document")
-        detectedFormat = nil
-        present(failurePage: ViewerFailureViewController(
-            title: String(localized: "Unable to Display This Document"),
-            message: String(localized: "iOS could not display this document. To see what is inside it, choose another format under Open As."),
-        ))
+    private func viewerMoreElements(openAs: UIMenu) -> [UIMenuElement] {
+        guard snapshot == nil else { return FilaMenu.groups(childMenuElements, [openAs]) }
+        return fileActions().menuElements(
+            for: details.path,
+            node: details.node,
+            additional: childMenuElements,
+            viewAs: openAs,
+            includesProperties: false,
+            includesShare: false,
+            offersExtraction: detectedFormat != .archive,
+            confirm: { [weak self] in self?.confirmFileAction($0) },
+        ).viewerMore
     }
 
     /// Whether the open was refused for the file's mode or flags, and
@@ -357,7 +431,7 @@ final class ViewerContainerViewController: TabContentViewController {
     /// and without it the app changes only what its own user owns. Not the
     /// daemon refusing the app, which carries no errno.
     private func canChangePermissions(after error: Error) -> Bool {
-        guard let failure = error as? FilaFailure,
+        guard snapshot == nil, let failure = error as? FilaFailure,
               failure.systemError == EACCES || failure.systemError == EPERM else { return false }
         return FileSession.shared.hello?.isPrivileged == true || details.node.ownerID == getuid()
     }
@@ -365,9 +439,8 @@ final class ViewerContainerViewController: TabContentViewController {
     /// Through the same path as Properties in the menu, which reads the
     /// file's details again: the ones this screen holds predate the refusal.
     private func showProperties() {
-        guard presentedViewController == nil else { return }
-        let directory = URL(fileURLWithPath: details.path).deletingLastPathComponent().path
-        FileActions(presenter: self, directory: directory).showProperties(details.path)
+        guard snapshot == nil, menuItem.isEnabled, presentedViewController == nil else { return }
+        fileActions().showProperties(details.path)
     }
 
     private func reopen(as format: FileFormat) {
@@ -391,6 +464,7 @@ final class ViewerContainerViewController: TabContentViewController {
             button.isEnabled = false
         }
         menuItem.isEnabled = false
+        refreshTitleMenu()
         let details = details
         let link = link
         Task { [weak self] in
@@ -399,38 +473,21 @@ final class ViewerContainerViewController: TabContentViewController {
                 for (button, wasEnabled) in buttons {
                     button.isEnabled = wasEnabled
                 }
+                self?.refreshTitleMenu()
             }
             do {
                 let file = try await DescriptorFile.open(details.path, link: link)
-                try self?.present(format: format, file: file)
+                try await self?.present(format: format, file: file)
             } catch {
                 self?.presentMessage(String(localized: "Unable to Open This File"), message: FailureMessage.text(for: error))
             }
         }
     }
 
-    private static func name(of format: FileFormat) -> String {
-        switch format {
-        case .propertyList: String(localized: "Property List")
-        case .machO: String(localized: "Mach-O")
-        case .archive: String(localized: "Archive")
-        case .image: String(localized: "Image")
-        case .audio: String(localized: "Audio")
-        case .video: String(localized: "Video")
-        case .pdf: String(localized: "PDF")
-        case .document: String(localized: "Document")
-        case .sqlite: String(localized: "Database")
-        case .text: String(localized: "Text")
-        case .binary: String(localized: "Hex")
-        }
-    }
 }
 
 /// What a viewer shows when the file could not be opened, or when a document
-/// could not be drawn. Not a connection failure — those are never surfaced —
-/// but a refusal from the kernel, or WebKit declining the document. Only the
-/// caller knows whether there is something to do about it, so the button is
-/// the caller's.
+/// could not be drawn. The caller supplies an action when available.
 final class ViewerFailureViewController: TabContentViewController {
     private let heading: String
     private let message: String

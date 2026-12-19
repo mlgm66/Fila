@@ -116,6 +116,7 @@ extension FileNode {
             linkCount: UInt64(metadata.st_nlink),
             inode: metadata.st_ino,
             link: kind == .symbolicLink ? filaReadSymbolicLink(directory, entry) : nil,
+            directoryEntryCount: kind == .directory ? DirectoryEntryMetadata.count(at: directory, named: entry) : nil,
         )
     }
 }

@@ -20,6 +20,8 @@
                 xpc_dictionary_set_string(request, FilaWireKey.trashID, trashID.uuidString)
             }
             xpc_dictionary_set_bool(request, FilaWireKey.overwrite, overwrite)
+            if keepBoth { xpc_dictionary_set_bool(request, FilaWireKey.keepBoth, true) }
+            if let folderConflict { xpc_dictionary_set_uint64(request, FilaWireKey.folderConflict, folderConflict.rawValue) }
             xpc_dictionary_set_bool(request, FilaWireKey.overrideGuard, overrideGuard)
             query?.encode(into: request)
             archive?.encode(into: request)
@@ -35,6 +37,9 @@
                 sources.append(String(cString: value))
             }
             guard !sources.isEmpty else { return nil }
+            let folderConflictCode = xpc_dictionary_get_uint64(request, FilaWireKey.folderConflict)
+            let folderConflict = FolderConflict(rawValue: folderConflictCode)
+            guard folderConflictCode == 0 || folderConflict != nil else { return nil }
             var trashID: UUID?
             if let text = xpc_dictionary_get_string(request, FilaWireKey.trashID) {
                 guard let identity = UUID(uuidString: String(cString: text)) else { return nil }
@@ -47,6 +52,8 @@
                 useTrash: xpc_dictionary_get_bool(request, FilaWireKey.useTrash),
                 trashID: trashID,
                 overwrite: xpc_dictionary_get_bool(request, FilaWireKey.overwrite),
+                keepBoth: xpc_dictionary_get_bool(request, FilaWireKey.keepBoth),
+                folderConflict: folderConflict,
                 overrideGuard: xpc_dictionary_get_bool(request, FilaWireKey.overrideGuard),
                 query: SearchQuery(decoding: request),
                 archive: ArchiveOptions(decoding: request),
@@ -71,6 +78,7 @@
                 xpc_dictionary_set_int64(message, FilaWireKey.itemsDone, progress.itemsDone)
                 xpc_dictionary_set_int64(message, FilaWireKey.itemsTotal, progress.itemsTotal)
                 xpc_dictionary_set_string(message, FilaWireKey.path, progress.currentPath)
+                xpc_dictionary_set_bool(message, FilaWireKey.committing, progress.isCommitting)
             case let .completed(failure, skipped):
                 xpc_dictionary_set_bool(message, FilaWireKey.jobPhase, true)
                 failure.encode(into: message)
@@ -87,16 +95,8 @@
             let identifier = xpc_dictionary_get_uint64(message, FilaWireKey.jobIdentifier)
             let path = xpc_dictionary_get_string(message, FilaWireKey.path).map { String(cString: $0) }
             if xpc_dictionary_get_bool(message, FilaWireKey.jobPhase) {
-                let code = FilaReplyCode(rawValue: xpc_dictionary_get_int64(message, FilaWireKey.code))
-                    ?? .operationFailed
                 return (identifier, .completed(
-                    FilaFailure(
-                        code: code,
-                        systemError: Int32(truncatingIfNeeded: xpc_dictionary_get_int64(message, FilaWireKey.errno)),
-                        path: path,
-                        reason: xpc_dictionary_get_string(message, FilaWireKey.failureReason)
-                            .flatMap { FilaFailureReason(rawValue: String(cString: $0)) },
-                    ),
+                    FilaFailure.decodeOutcome(message),
                     skipped: max(0, xpc_dictionary_get_int64(message, FilaWireKey.skippedItems)),
                 ))
             }
@@ -106,6 +106,7 @@
                 itemsDone: xpc_dictionary_get_int64(message, FilaWireKey.itemsDone),
                 itemsTotal: xpc_dictionary_get_int64(message, FilaWireKey.itemsTotal),
                 currentPath: path ?? "",
+                isCommitting: xpc_dictionary_get_bool(message, FilaWireKey.committing),
             )))
         }
     }

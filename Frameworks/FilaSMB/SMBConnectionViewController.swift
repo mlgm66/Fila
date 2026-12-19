@@ -381,8 +381,6 @@ final class SMBConnectionViewController: UITableViewController {
                     context.dispose()
                 }
             }
-            // Two actions sit side by side, Cancel leading; more stack, the
-            // choices first and Cancel last. Either way Cancel stays plain.
             if choices.count < 2 {
                 cancel()
             }
@@ -402,7 +400,7 @@ final class SMBConnectionViewController: UITableViewController {
             if choices.count >= 2 {
                 cancel()
             }
-        }
+        }.withFilledAlertButtons()
     }
 
     /// The password a connection made from this form uses: the edited
@@ -472,7 +470,7 @@ final class SMBConnectionViewController: UITableViewController {
                     Task { @MainActor in await self?.commit(saving) }
                 }
             }
-        }
+        }.withFilledAlertButtons()
         present(alert, animated: true)
     }
 

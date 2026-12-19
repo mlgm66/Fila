@@ -1,19 +1,14 @@
+import FilaBackendUI
+import SnapKit
 import SPIndicator
 import Then
 import UIKit
 
-/// Queued operation feedback rendered and animated by SPIndicator. The window
-/// keeps a completed operation visible across navigation, sheets, and alerts;
-/// touches outside the indicator continue to the screen below it.
-///
-/// One line, and nothing to press. An indicator has no room for a control that
-/// reads as one, and the second half of "Moved to Trash · Put Back" was a label
-/// people took for a button. Undo lives on its task row, which has an actual
-/// button and is still there a minute later.
+/// 跨页面显示任务反馈。等待处理的提示可点进任务列表。
 @MainActor
 enum Toast {
-    static func show(_ title: String) {
-        presenter.enqueue(title)
+    static func show(_ title: String, open: (() -> Void)? = nil) {
+        presenter.enqueue(title, open: open)
     }
 
     private static let presenter = Presenter()
@@ -22,26 +17,26 @@ enum Toast {
 @MainActor
 private final class Presenter {
     private static let sceneAttempts = 10
-    private var queue: [String] = []
+    private var queue: [(title: String, open: (() -> Void)?)] = []
     private var window: PassthroughWindow?
-    private var indicator: SPIndicatorView?
+    private var indicator: LinkedToast?
     private var waiting: Task<Void, Never>?
+    private var dismissal: Task<Void, Never>?
 
-    func enqueue(_ title: String) {
-        queue.append(title)
+    func enqueue(_ title: String, open: (() -> Void)?) {
+        queue.append((title, open))
         guard window == nil, waiting == nil else { return }
         showNext(attempt: 0)
     }
 
     private func showNext(attempt: Int) {
         waiting = nil
-        guard window == nil, let title = queue.first else { return }
+        guard window == nil, let entry = queue.first else { return }
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive })
         else {
             guard attempt < Self.sceneAttempts else {
-                // The Tasks list retains the same result when no scene appears.
                 queue.removeAll()
                 return
             }
@@ -54,6 +49,7 @@ private final class Presenter {
         }
         queue.removeFirst()
 
+        let contentWindow = scene.keyWindow
         let host = PassthroughWindow(windowScene: scene).then {
             $0.windowLevel = .alert + 1
             $0.backgroundColor = .clear
@@ -65,22 +61,91 @@ private final class Presenter {
         host.layoutIfNeeded()
         window = host
 
-        let indicator = SPIndicatorView(title: title, message: nil, preset: .done).then {
+        let preset: SPIndicatorIconPreset = entry.open == nil
+            ? .done : .custom(UIImage(systemName: "exclamationmark.circle.fill") ?? UIImage())
+        let indicator = LinkedToast(title: entry.title, message: nil, preset: preset).then {
+            $0.gestureRecognizers = nil
             $0.titleLabel?.adjustsFontForContentSizeCategory = true
             $0.titleLabel?.numberOfLines = 1
             $0.isAccessibilityElement = true
-            $0.accessibilityLabel = title
+            $0.accessibilityLabel = entry.title
+            if let open = entry.open {
+                $0.link(open)
+            } else {
+                $0.enableSwipeDismissal()
+            }
         }
-        indicator.presentWindow = host
+        root.view.addSubview(indicator)
+        let safeArea = root.view.safeAreaLayoutGuide
+        let inset = contentWindow?.safeAreaInsets.top ?? 0
+        let size = indicator.sizeThatFits(root.view.bounds.size)
+        indicator.snp.makeConstraints { make in
+            make.top.greaterThanOrEqualTo(root.view.snp.top).offset(inset)
+            make.top.equalTo(safeArea).priority(.high)
+            make.centerX.equalTo(safeArea)
+            make.width.equalTo(size.width).priority(.high)
+            make.width.lessThanOrEqualTo(safeArea).offset(-2 * FilaUI.Spacing.medium)
+            make.height.equalTo(size.height)
+        }
+        root.view.layoutIfNeeded()
         self.indicator = indicator
-        indicator.present(duration: 3, haptic: .none) { [weak self, weak indicator] in
-            guard let self, self.indicator === indicator else { return }
-            self.indicator = nil
-            host.isHidden = true
-            window = nil
-            showNext(attempt: 0)
+        indicator.onDismiss = { [weak self, weak indicator] in
+            guard let indicator else { return }
+            self?.dismiss(indicator)
         }
-        UIAccessibility.post(notification: .announcement, argument: title)
+        indicator.alpha = 0
+        UIView.animate(withDuration: 0.2) { indicator.alpha = 1 }
+        (indicator.iconView as? SPIndicatorIconAnimatable)?.animate()
+        dismissal = Task { [weak indicator] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            indicator?.dismiss()
+        }
+        UIAccessibility.post(notification: .announcement, argument: entry.title)
+    }
+
+    private func dismiss(_ indicator: LinkedToast) {
+        guard self.indicator === indicator, let host = window else { return }
+        dismissal?.cancel()
+        dismissal = nil
+        self.indicator = nil
+        UIView.animate(withDuration: 0.2, animations: {
+            indicator.alpha = 0
+        }) { [weak self] _ in
+            host.isHidden = true
+            self?.window = nil
+            self?.showNext(attempt: 0)
+        }
+    }
+}
+
+private final class LinkedToast: SPIndicatorView {
+    var onDismiss: (() -> Void)?
+    private var open: (() -> Void)?
+
+    func enableSwipeDismissal() {
+        let swipe = UISwipeGestureRecognizer(target: self, action: #selector(dismiss))
+        swipe.direction = .up
+        addGestureRecognizer(swipe)
+    }
+
+    override func dismiss() { onDismiss?() }
+
+    func link(_ open: @escaping () -> Void) {
+        self.open = open
+        accessibilityTraits.insert(.button)
+        accessibilityHint = String(localized: "Opens Tasks")
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
+    }
+
+    @objc private func tapped() { _ = accessibilityActivate() }
+
+    override func accessibilityActivate() -> Bool {
+        guard let open else { return super.accessibilityActivate() }
+        self.open = nil
+        dismiss()
+        open()
+        return true
     }
 }
 

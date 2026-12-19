@@ -121,21 +121,16 @@ struct ByteRange {
 /// fixed C locale — a formatter left on the device's locale writes month names
 /// no client can read back.
 enum HTTPDate {
-    private static let http: DateFormatter = {
+    private static func makeFormatter(_ format: String) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "GMT")
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        formatter.dateFormat = format
         return formatter
-    }()
+    }
 
-    private static let iso: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "GMT")
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
-        return formatter
-    }()
+    private static let http = makeFormatter("EEE, dd MMM yyyy HH:mm:ss 'GMT'")
+    private static let iso = makeFormatter("yyyy-MM-dd'T'HH:mm:ss'Z'")
 
     static func rfc1123(_ seconds: Double) -> String {
         http.string(from: Date(timeIntervalSince1970: seconds))

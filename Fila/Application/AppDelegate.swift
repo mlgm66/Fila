@@ -27,12 +27,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // Module screens borrow the app's browsers, pickers and feedback from
         // here; assigned before any scene can make one.
         BackendScreens.shell = AppBackendShell()
-        let info = Bundle.main.infoDictionary
-        FilaLog.info(
-            "Fila \(info?["CFBundleShortVersionString"] as? String ?? "?")"
-                + " (\(info?["CFBundleVersion"] as? String ?? "?"))"
-                + " on \(ProcessInfo.processInfo.operatingSystemVersionString)",
-        )
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        FilaLog.info("Fila \(version)")
         Task {
             do { try await FileSession.shared.prepareTemporaryFiles() }
             catch { FilaLog.error("Temporary workspace preparation failed: \(error)") }
@@ -50,10 +46,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         return configuration
     }
 
-    /// A window closed in the app switcher, or one iOS gave up restoring:
-    /// its tabs go with it. The one place a window's list is dropped on
-    /// purpose — see `BrowserTabStore.forget`.
-    func application(_: UIApplication, didDiscardSceneSessions sessions: Set<UISceneSession>) {
+    func application(_: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        RootSplitViewController.orientationMask(for: window)
+    }
+
+    /// 单窗口设备重新启动时仍需保留上次标签，由新场景接管。
+    func application(_ application: UIApplication, didDiscardSceneSessions sessions: Set<UISceneSession>) {
+        guard application.supportsMultipleScenes else { return }
         FilaLog.info("\(sessions.count) scene session(s) discarded")
         BrowserTabStore.forget(sessions.map(\.persistentIdentifier))
     }
@@ -96,7 +95,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                         QuietExit.run { self.applicationWillTerminate(.shared) }
                     }
                 }
-            }
+            }.withFilledAlertButtons()
             top.present(alert, animated: true)
         }
     }

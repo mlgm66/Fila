@@ -1,3 +1,4 @@
+import AVKit
 import FilaBackendKit
 import FilaBackendUI
 import Then
@@ -21,8 +22,7 @@ import UIKit
 /// off screen, it is a sheet, and the browser is the root of the app rather
 /// than something you reach past a list of places.
 final class RootSplitViewController: UISplitViewController {
-    /// The primary column, and only ever that. A phone reaches the same
-    /// destinations through every page's Go menu and the tab overview's plus.
+    /// 宽布局的侧栏列。底栏星标在所有布局打开同一类地点页面。
     let sidebar = SidebarViewController()
 
     /// This window's tabs. One list per window scene, keyed by the scene
@@ -35,6 +35,23 @@ final class RootSplitViewController: UISplitViewController {
     let content: TabContainerViewController
     private let wideContent = UIViewController()
     private let compactContent = UIViewController()
+    private var sidebarDismissal: CADisplayLink?
+
+    static func orientationMask(for window: UIWindow?) -> UIInterfaceOrientationMask {
+        if let root = window?.rootViewController as? RootSplitViewController {
+            return root.supportedInterfaceOrientations
+        }
+        return UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        if traitCollection.userInterfaceIdiom == .pad { return .all }
+        if #available(iOS 16.0, *), let video = presentedViewController as? VideoRotationViewController {
+            return video.supportedInterfaceOrientations
+        }
+        if presentedViewController is AVPlayerViewController { return .allButUpsideDown }
+        return .portrait
+    }
 
     /// `sessionIdentifier` is the scene session's `persistentIdentifier`:
     /// what the window's tabs are stored under.
@@ -52,9 +69,7 @@ final class RootSplitViewController: UISplitViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // Now, not on first use: the menus read it synchronously, and on a
-        // phone the sidebar column never loads — a Go menu that built the
-        // model itself showed it before any backend had reported, without Places.
+        // 提前加载地点列表，让标签页的新建菜单能同步读取。
         _ = BackendComposition.sidebar
         delegate = self
         displayModeButtonVisibility = .never
@@ -131,9 +146,7 @@ final class RootSplitViewController: UISplitViewController {
             image: UIImage(systemName: "sidebar.leading"),
             primaryAction: UIAction { [weak self] _ in
                 guard let self else { return }
-                if isCollapsed {
-                    presentSidebar()
-                } else if displayMode == .secondaryOnly {
+                if displayMode == .secondaryOnly {
                     show(.primary)
                 } else {
                     hide(.primary)
@@ -149,22 +162,8 @@ final class RootSplitViewController: UISplitViewController {
         }
     }
 
-    /// A standard Back item preserves the guarded history menu while allowing
-    /// the sidebar toggle to move between columns independently.
     private func makeNavigationBack() -> UIBarButtonItem {
-        UIBarButtonItem(
-            image: UIImage(systemName: "chevron.backward"),
-            primaryAction: UIAction { [weak self] _ in
-                self?.navigateBack()
-            },
-        ).then {
-            $0.accessibilityLabel = String(localized: "Back")
-            $0.title = String(localized: "Back")
-            if #available(iOS 26.0, *) {
-                $0.identifier = "back"
-                $0.sharesBackground = false
-            }
-        }
+        NavigationBackButton.makeItem { [weak self] in self?.navigateBack() }
     }
 
     private var announcedDisplayMode: UISplitViewController.DisplayMode?
@@ -190,12 +189,14 @@ final class RootSplitViewController: UISplitViewController {
         leadingItems: [UIBarButtonItem]? = nil,
     ) {
         let item = controller.navigationItem
+        let bar = navigation.navigationBar
+        if item.titleView == nil, !item.hasFileTitleMenu {
+            item.titleView = CenteredNavigationTitleView(item: item, bar: bar)
+        }
         let toggle = self.item(in: sidebarToggles, for: controller, make: makeSidebarToggle)
         let back = self.item(in: navigationBacks, for: controller, make: makeNavigationBack)
         let inSidebar = !isCollapsed && (announcedDisplayMode ?? displayMode) != .secondaryOnly
-        // Collapsed, the toggle opens Places as a sheet, not a column: say so
-        // with the shape of an index rather than of a sidebar.
-        toggle.image = UIImage(systemName: isCollapsed ? "bookmark" : "sidebar.leading")
+        let showsToggle = !isCollapsed && !inSidebar && controller is FileBrowserViewController
         var buttons = (leadingItems ?? item.leftBarButtonItems ?? [])
             .filter { $0 !== toggle && $0 !== back }
         // An editor or selection mode owns its Cancel/guarded Back. Keep that
@@ -204,7 +205,8 @@ final class RootSplitViewController: UISplitViewController {
             if !ancestors.isEmpty, buttons.isEmpty {
                 back.menu = UIMenu(children: ancestors.reversed().map { destination in
                     UIAction(
-                        title: destination.navigationItem.title ?? destination.title ?? String(localized: "Back"),
+                        title: (destination as? FileBrowserViewController)?.title
+                            ?? destination.navigationItem.title ?? destination.title ?? String(localized: "Back"),
                     ) { [weak self, weak destination] _ in
                         guard let destination else { return }
                         self?.navigateBack(to: destination)
@@ -212,7 +214,8 @@ final class RootSplitViewController: UISplitViewController {
                 })
                 buttons.insert(back, at: 0)
             } else if ancestors.isEmpty, buttons.isEmpty,
-                      let browser = controller as? FileBrowserViewController, hasParent(browser.directory)
+                      let browser = controller as? FileBrowserViewController,
+                      parentDirectory(of: browser.directory) != nil
             {
                 back.menu = nil
                 buttons.insert(back, at: 0)
@@ -220,13 +223,7 @@ final class RootSplitViewController: UISplitViewController {
             // Custom leading items suppress UIKit's default Back control.
             // Keep its native edge transition, subject to editor guards.
             navigation.interactivePopGestureRecognizer?.delegate = self
-            // The Places page is the folder browser's own control, and on a
-            // phone it is the only way into it: the Go menu and the
-            // breadcrumb's long press are its destinations flattened into a
-            // menu, not the page. A viewer, an editor, a settings page or the
-            // tab overview is not a folder and has no places to jump to; they
-            // keep Back alone.
-            if !inSidebar, controller is FileBrowserViewController {
+            if showsToggle {
                 buttons.append(toggle)
             }
         }
@@ -240,15 +237,11 @@ final class RootSplitViewController: UISplitViewController {
         sidebar.setColumnToggle(inSidebar ? columnToggle : nil, animated: animated)
     }
 
-    /// Whether Back at the root of a tab's stack has a folder to open. Not at
-    /// `/`, and not at the local backend's own root: inside a container that
-    /// is Documents, and nothing above it is offered — the breadcrumb and the
-    /// restored tab chain stop there too.
-    private func hasParent(_ directory: String) -> Bool {
-        guard directory != "/" else { return false }
+    private func parentDirectory(of directory: String) -> String? {
         let root = FileSession.shared.local.rootPath
-        guard root != "/" else { return true }
-        return ![root, URL(fileURLWithPath: root).resolvingSymlinksInPath().path].contains(directory)
+        let resolvedRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+        guard directory != "/", directory != root, directory != resolvedRoot else { return nil }
+        return (directory as NSString).deletingLastPathComponent
     }
 
     private func navigateBack(to requested: UIViewController? = nil) {
@@ -258,8 +251,8 @@ final class RootSplitViewController: UISplitViewController {
               navigation.transitionCoordinator == nil else { return }
         if navigation.viewControllers.count == 1 {
             guard requested == nil, let browser = source as? FileBrowserViewController,
-                  hasParent(browser.directory) else { return }
-            let parent = FileBrowserViewController(directory: (browser.directory as NSString).deletingLastPathComponent)
+                  let directory = parentDirectory(of: browser.directory) else { return }
+            let parent = FileBrowserViewController(directory: directory)
             navigation.setViewControllers([parent, source], animated: false)
             navigation.popViewController(animated: true)
             return
@@ -290,28 +283,22 @@ final class RootSplitViewController: UISplitViewController {
     /// The compact column already hosts content. show(.secondary) while
     /// collapsed asks UIKit to push its navigation wrapper and crashes on iOS 18.
     func open(_ path: String, select: String? = nil) {
-        confirmLeavingContent { [weak self] in
+        content.showInstalledTab()
+        let sheet = presentedViewController as? UINavigationController
+        let fromSidebar = sheet?.viewControllers.first is SidebarViewController
+        content.showRoot(path, select: select, fromSidebar: fromSidebar) { [weak self, weak sheet] in
             guard let self else { return }
-            dismissSidebarSheet()
-            content.showRoot(path, select: select)
+            if fromSidebar {
+                if let sheet, presentedViewController === sheet {
+                    dismissSidebarAfterFrame(sheet)
+                }
+            } else {
+                dismissSidebarSheet()
+            }
             if !isCollapsed {
                 show(.secondary)
             }
         }
-    }
-
-    /// A folder named by a crumb on a screen that is not a browser — a
-    /// viewer, a search, a terminal. Back to that folder's browser when it is
-    /// on the stack, which it is after a descent; otherwise a jump to it,
-    /// the way the sidebar's rows arrive.
-    func showDirectory(_ path: String, from screen: UIViewController) {
-        if let navigation = screen.navigationController,
-           let browser = navigation.viewControllers.last(where: { ($0 as? FileBrowserViewController)?.directory == path })
-        {
-            navigation.popToViewController(browser, animated: true)
-            return
-        }
-        open(path)
     }
 
     /// Pushes a screen into the current tab — a viewer, an editor, a search, a
@@ -319,14 +306,28 @@ final class RootSplitViewController: UISplitViewController {
     /// what makes "a tab can be covered by a preview" true without a second
     /// mechanism for each kind of cover.
     func push(_ viewController: UIViewController, animated: Bool = true) {
-        confirmLeavingContent(replacing: false) { [weak self] in
-            self?.dismissSidebarSheet()
-            self?.content.navigation?.pushViewController(viewController, animated: animated)
-        }
+        content.showInstalledTab()
+        dismissSidebarSheet()
+        content.navigation?.pushViewController(viewController, animated: animated)
     }
 
-    /// A catalogue or a server replaces the tab's page, with no transition —
-    /// the sidebar's row and the Go menu both land here.
+    func openTagResults(_ id: UUID) {
+        let results = TagResultsViewController(id: id)
+        guard let sheet = presentedViewController as? UINavigationController,
+              sheet.viewControllers.first is SidebarViewController else {
+            push(results)
+            return
+        }
+        guard !sheet.isBeingDismissed else { return }
+        content.showInstalledTab()
+        guard let navigation = content.navigation else { return }
+        results.loadViewIfNeeded()
+        navigation.setViewControllers(navigation.viewControllers + [results], animated: false)
+        guard navigation.topViewController === results else { return }
+        dismissSidebarAfterFrame(sheet)
+    }
+
+    /// A catalogue or a server replaces the tab's page, with no transition.
     ///
     /// In a regular layout that is the whole story: the sidebar column stays on
     /// screen, so another row is one tap away and the page needs no history of
@@ -335,22 +336,20 @@ final class RootSplitViewController: UISplitViewController {
     /// nothing but itself had no way back. There the page lands *on top of* the
     /// one it was made from instead.
     func replace(_ viewController: UIViewController) {
-        confirmLeavingContent { [weak self] in
-            guard let self else { return }
+        content.showInstalledTab()
+        guard let navigation = content.navigation else { return }
+        let compact = isCollapsed
+        var retained = compact ? navigation.viewControllers : []
+        if let top = retained.last, type(of: top) == type(of: viewController) {
+            retained.removeLast()
+        }
+        let destination = retained + [viewController]
+        let outgoing = navigation.viewControllers.dropFirst(retained.count)
+        navigation.confirmRemoving(Array(outgoing)) { [weak self, weak navigation] in
+            guard let self, let navigation, content.navigation === navigation, isCollapsed == compact else { return }
             dismissSidebarSheet()
-            if isCollapsed {
-                var stack = content.navigation?.viewControllers ?? []
-                // The same catalogue twice is the same place: a second tap on
-                // its row replaces the page rather than stacking another copy.
-                if let top = stack.last, type(of: top) == type(of: viewController) {
-                    stack.removeLast()
-                }
-                stack.append(viewController)
-                content.navigation?.setViewControllers(stack, animated: false)
-            } else {
-                content.navigation?.setViewControllers([viewController], animated: false)
-                show(.secondary)
-            }
+            navigation.setViewControllers(destination, animated: false)
+            if !compact { show(.secondary) }
         }
     }
 
@@ -390,7 +389,30 @@ final class RootSplitViewController: UISplitViewController {
     /// to. In a regular one the page stands alone, as it always has: the
     /// sidebar column is the way out.
     func openInNewTab(location: BackendLocation) {
-        guard let screen = SidebarLocation.screen(for: location), !tabs.isFull else { return }
+        guard let screen = SidebarLocation.screen(for: location) else { return }
+        openInNewTab(screen: screen)
+    }
+
+    var currentFavoriteDirectory: String {
+        for controller in (content.navigation?.viewControllers ?? []).reversed() {
+            if let browser = controller as? FileBrowserViewController { return browser.directory }
+            if let browser = controller as? FilesFavoriteBrowserViewController { return browser.directory }
+        }
+        return FileSession.shared.lastDirectoryPath
+    }
+
+    func openFilesFavorite(_ id: UUID, asNewTab: Bool = false) {
+        guard let folder = FileSession.shared.local.filesFavorite(id) else { return }
+        let screen = FilesFavoriteBrowserViewController(id: id, folder: folder)
+        if asNewTab {
+            openInNewTab(screen: screen)
+        } else {
+            replace(screen)
+        }
+    }
+
+    private func openInNewTab(screen: UIViewController) {
+        guard !tabs.isFull else { return }
         content.captureCurrentTab()
         let directory = AppPreferences.shared.launchDirectory
         guard tabs.open(directory) != nil else { return }
@@ -407,15 +429,11 @@ final class RootSplitViewController: UISplitViewController {
             String(localized: "Too Many Tabs"),
             message: String(localized: "This folder opened in the current tab. Close a tab to open a new one."),
         )
-        confirmLeavingContent { [weak self] in
-            guard let self else { return }
-            // A file to select is a jump to its folder, as `fila://reveal` is:
-            // the browser's own descent has nothing to select with.
-            if select == nil, let browser = content.navigation?.topViewController as? FileBrowserViewController {
-                browser.open(directory: path)
-            } else {
-                content.showRoot(path, select: select)
-            }
+        content.showInstalledTab()
+        if select == nil, let browser = content.navigation?.topViewController as? FileBrowserViewController {
+            browser.open(directory: path)
+        } else {
+            open(path, select: select)
         }
     }
 
@@ -446,11 +464,6 @@ final class RootSplitViewController: UISplitViewController {
         if !isCollapsed {
             show(.secondary)
         }
-    }
-
-    /// The overview covers the content, without dismissing any document.
-    func presentTabSwitcher() {
-        content.showTabSwitcher()
     }
 
     func selectTab(_ id: UUID) {
@@ -495,43 +508,6 @@ final class RootSplitViewController: UISplitViewController {
         }
     }
 
-    /// Closing or replacing content consults the editor that owns its work.
-    /// Merely switching to another retained tab does not discard anything.
-    ///
-    /// `replacing` is false for a push, which covers the page and leaves it in
-    /// the stack, so a running install under it carries on.
-    private func confirmLeavingContent(replacing: Bool = true, _ leave: @escaping () -> Void) {
-        // The page on this screen, not a tab still arriving from a menu: a
-        // push or replace acts on what the person is looking at.
-        content.showInstalledTab()
-        if replacing, refusesLeavingInstall() {
-            return
-        }
-        let navigation = content.navigation
-        let source = navigation?.topViewController
-        let viewer = navigation?.viewControllers.compactMap { $0 as? ViewerContainerViewController }.last
-        let finish = { [weak self, weak navigation, weak source] in
-            // Saving may finish after a tab switch. Its permission applies
-            // only to the page that asked, never to a newly selected editor.
-            guard let self, content.navigation === navigation,
-                  navigation?.topViewController === source else { return }
-            leave()
-        }
-        if let confirm = viewer?.confirmReplacement {
-            confirm({}, finish)
-        } else {
-            leave()
-        }
-    }
-
-    /// A package install running in this tab, said so before a replacement
-    /// starts rather than when it lands: the navigation would refuse it too,
-    /// but after the sidebar closed and the tab store had recorded the jump.
-    private func refusesLeavingInstall() -> Bool {
-        guard let navigation = content.navigation as? TabNavigationController else { return false }
-        return navigation.refusesRemoving(navigation.viewControllers)
-    }
-
     /// Called when the app goes away. The stack is already written down on
     /// every push and pop; this catches the scroll position, which moves
     /// continuously and is not worth a notification per pixel.
@@ -541,29 +517,72 @@ final class RootSplitViewController: UISplitViewController {
 
     // MARK: - The sidebar
 
-    /// A column where the width is regular, a sheet where it is compact.
-    ///
-    /// The phone gets a *second* `SidebarViewController` rather than the one in
-    /// the primary column, because that one is inside the split view's own
-    /// navigation controller and moving a view controller out of a container to
-    /// present it and back again is a great deal of ceremony for a list that
-    /// rebuilds itself from `UserDefaults` in a millisecond.
-    func presentSidebar() {
-        guard isCollapsed else {
-            show(.primary)
-            return
-        }
-        presentAsSheet(UINavigationController(rootViewController: SidebarViewController()))
+    func presentSidebar(_ mode: SidebarViewController.Mode) {
+        guard presentedViewController == nil else { return }
+        presentAsSheet(UINavigationController(rootViewController: SidebarViewController(mode: mode)))
     }
 
-    /// The shell's own sheets — Places on a phone, Settings anywhere —
-    /// give way when content is replaced beneath them: a server saved in
-    /// Settings › Servers opens, and the sheet that added it is not left
-    /// covering it. Any other presentation stays.
+    private func dismissSidebarAfterFrame(_ sheet: UIViewController) {
+        sidebarDismissal?.invalidate()
+        content.viewIfLoaded?.layoutIfNeeded()
+        let dismissal = SidebarDismissal { [weak self, weak sheet] in
+            guard let self else { return }
+            sidebarDismissal = nil
+            guard let sheet, presentedViewController === sheet, !sheet.isBeingDismissed else { return }
+            dismiss(animated: true)
+        }
+        let link = CADisplayLink(target: dismissal, selector: #selector(SidebarDismissal.tick(_:)))
+        sidebarDismissal = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @MainActor
+    private final class SidebarDismissal: NSObject {
+        private let dismiss: () -> Void
+        private let installedAt = CACurrentMediaTime()
+
+        init(_ dismiss: @escaping () -> Void) {
+            self.dismiss = dismiss
+        }
+
+        @objc func tick(_ link: CADisplayLink) {
+            guard link.timestamp >= installedAt else { return }
+            link.invalidate()
+            dismiss()
+        }
+    }
+
+    /// 从地点、最近使用或设置打开内容时，关闭覆盖在标签页上的面板。
     private func dismissSidebarSheet() {
         let root = (presentedViewController as? UINavigationController)?.viewControllers.first
         guard root is SidebarViewController || root is SettingsViewController else { return }
         dismiss(animated: true)
+    }
+}
+
+enum NavigationBackButton {
+    static func makeItem(isCancel: Bool = false, action: @escaping () -> Void) -> UIBarButtonItem {
+        let title = isCancel ? String(localized: "Cancel") : String(localized: "Back")
+        return UIBarButtonItem(image: image(isCancel: isCancel), primaryAction: UIAction { _ in action() }).then {
+            $0.title = title
+            $0.accessibilityLabel = title
+            if #available(iOS 26.0, *) {
+                $0.identifier = "back"
+                $0.sharesBackground = false
+            }
+        }
+    }
+
+    /// 将系统符号放进同尺寸的图像，切换时保持相邻原生按钮的位置。
+    private static func image(isCancel: Bool) -> UIImage? {
+        let configuration = UIImage.SymbolConfiguration(pointSize: 20)
+        guard let symbol = UIImage(systemName: isCancel ? "xmark" : "chevron.left", withConfiguration: configuration) else { return nil }
+        let side = FilaUI.IconSize.inline
+        let origin = CGPoint(x: (side - symbol.size.width) / 2, y: (side - symbol.size.height) / 2)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
+            symbol.draw(at: origin)
+        }.withRenderingMode(.alwaysTemplate)
+        return isCancel ? image : image.imageFlippedForRightToLeftLayoutDirection()
     }
 }
 

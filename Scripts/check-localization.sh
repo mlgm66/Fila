@@ -81,4 +81,31 @@ done < <(
 if [ "$fail" -ne 0 ]; then
     exit 65
 fi
-echo "localization: no extraction markers, no unextractable literals"
+
+python3 - "$root" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(sys.argv[1])
+languages = set("ar de es fr it ja ko pt-BR ru vi zh-Hans zh-Hant".split())
+paths = subprocess.check_output(
+    ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root,
+).split(b"\0")
+failures = []
+for path in sorted({Path(raw.decode()) for raw in paths if raw.endswith(b".xcstrings")}):
+    catalogue = root / path
+    if not catalogue.is_file():
+        continue
+    for key, record in json.loads(catalogue.read_text())["strings"].items():
+        if not key or not record.get("shouldTranslate", True):
+            continue
+        localizations = record.get("localizations", {})
+        missing = sorted(language for language in languages if not localizations.get(language))
+        if missing:
+            failures.append(f'{path}: {key!r} missing {", ".join(missing)}')
+if failures:
+    sys.exit("\n".join(f"error: {failure}" for failure in failures))
+PY
+echo "localization: no extraction markers or unextractable literals, all release languages present"

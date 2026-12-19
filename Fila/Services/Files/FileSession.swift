@@ -322,9 +322,7 @@ final class FileSession {
 
     // MARK: - Bytes
 
-    /// Reads at most `limit` bytes of a file through a descriptor the daemon
-    /// opened as root. The bytes never touch the daemon — see the descriptor
-    /// rule in `Documentation/Architecture.md`.
+    /// 在应用内通过后端返回的文件描述符读取最多 `limit` 字节。
     func read(_ path: String, limit: Int) async throws -> Data {
         let descriptor = try await perform(retryOnDisconnect: true) { try await $0.open(path, flags: O_RDONLY) }
         return try await Task.detached { try DescriptorIO.readAndClose(descriptor, limit: limit) }.value

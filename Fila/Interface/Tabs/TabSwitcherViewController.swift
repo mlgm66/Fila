@@ -4,6 +4,42 @@ import SnapKit
 import Then
 import UIKit
 
+@MainActor
+final class TabPageSnapshot {
+    let view: UIView
+    let previewBounds: CGRect
+
+    init?(navigation: UINavigationController, afterScreenUpdates: Bool = false) {
+        let bounds = navigation.view.bounds
+        guard !bounds.isEmpty, let snapshot = navigation.view.snapshotView(afterScreenUpdates: afterScreenUpdates) else { return nil }
+        let preview = Self.previewBounds(in: navigation).intersection(bounds)
+        guard !preview.isEmpty else { return nil }
+        previewBounds = preview.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+        view = snapshot
+        view.bounds = CGRect(origin: .zero, size: bounds.size)
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+    }
+
+    private static func previewBounds(in navigation: UINavigationController) -> CGRect {
+        var frame = navigation.view.safeAreaLayoutGuide.layoutFrame
+        if !navigation.isToolbarHidden, let toolbar = navigation.toolbar,
+           toolbar.items?.contains(where: { $0.accessibilityIdentifier == "fila.tabs" }) == true {
+            let overlap = frame.intersection(toolbar.convert(toolbar.bounds, to: navigation.view))
+            if !overlap.isEmpty {
+                if overlap.width >= frame.width - 1 {
+                    frame.size.height = max(0, overlap.minY - frame.minY)
+                } else if overlap.height >= frame.height - 1 {
+                    frame = overlap.minX <= frame.minX
+                        ? CGRect(x: overlap.maxX, y: frame.minY, width: frame.maxX - overlap.maxX, height: frame.height)
+                        : CGRect(x: frame.minX, y: frame.minY, width: overlap.minX - frame.minX, height: frame.height)
+                }
+            }
+        }
+        return frame
+    }
+}
+
 /// The content overview shows the last visible frame of each live tab.
 final class TabSwitcherViewController: UIViewController {
     private weak var content: TabContainerViewController?
@@ -11,6 +47,7 @@ final class TabSwitcherViewController: UIViewController {
     private let store: BrowserTabStore
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, UUID>!
+    private var reorderGrabOffset: CGPoint?
 
     /// A tab kept out of the grid until `revealDeferred()`, so that a tab
     /// opened from a menu can be seen arriving rather than already there.
@@ -24,10 +61,9 @@ final class TabSwitcherViewController: UIViewController {
         content?.installedTabID ?? store.currentID
     }
 
-    init(content: TabContainerViewController, deferring: UUID? = nil) {
+    init(content: TabContainerViewController) {
         self.content = content
         store = content.store
-        deferred = deferring
         super.init(nibName: nil, bundle: nil)
         title = String(localized: "Tabs")
         navigationItem.largeTitleDisplayMode = .never
@@ -49,10 +85,12 @@ final class TabSwitcherViewController: UIViewController {
             $0.backgroundColor = .clear
             $0.delegate = self
             $0.alwaysBounceVertical = true
+            $0.contentInsetAdjustmentBehavior = .always
         }
         view.addSubview(collectionView)
-        collectionView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
+        collectionView.snp.makeConstraints {
+            $0.top.bottom.equalToSuperview()
+            $0.leading.trailing.equalTo(view.safeAreaLayoutGuide)
         }
 
         buildDataSource()
@@ -70,15 +108,19 @@ final class TabSwitcherViewController: UIViewController {
         TabGridLayout { _, environment in
             let inset = FilaUI.Spacing.large
             let spacing = FilaUI.Spacing.medium
-            let width = max(1, environment.container.effectiveContentSize.width - 2 * inset)
+            let area = environment.container.effectiveContentSize
+            let width = max(1, area.width - 2 * inset)
             let minimum: CGFloat = environment.traitCollection.preferredContentSizeCategory
                 .isAccessibilityCategory ? 280 : 160
             let columns = max(1, Int((width + spacing) / (minimum + spacing)))
+            let columnWidth = (width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
+            let lineHeight = UIFont.preferredFont(forTextStyle: .headline, compatibleWith: environment.traitCollection).lineHeight
+            let height = (columnWidth * thumbnailAspect).rounded() + max(FilaUI.minimumTapTarget, ceil(lineHeight)) + 2 * FilaUI.Spacing.small
             let item = NSCollectionLayoutItem(
-                layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .estimated(230)),
+                layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .fractionalHeight(1)),
             )
             let group = NSCollectionLayoutGroup.horizontal(
-                layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .estimated(230)),
+                layoutSize: .init(widthDimension: .fractionalWidth(1), heightDimension: .absolute(height)),
                 subitem: item,
                 count: columns,
             )
@@ -92,14 +134,7 @@ final class TabSwitcherViewController: UIViewController {
 
     private func buildDataSource() {
         let card = UICollectionView.CellRegistration<TabCardCell, UUID> { [weak self] cell, _, id in
-            guard let self, let tab = store.tabs.first(where: { $0.id == id }) else { return }
-            let preview = content?.preview(for: tab)
-            cell.configure(
-                title: preview?.title ?? tab.title,
-                path: tab.path,
-                image: preview?.image,
-                current: id == currentTabID,
-            ) { [weak self] in self?.shell?.closeTab(id) }
+            self?.configure(cell, for: id)
         }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collection, indexPath, id in
             collection.dequeueConfiguredReusableCell(using: card, for: indexPath, item: id)
@@ -107,6 +142,14 @@ final class TabSwitcherViewController: UIViewController {
         dataSource.reorderingHandlers.canReorderItem = { _ in true }
         dataSource.reorderingHandlers.didReorder = { [store] transaction in
             store.reorder(to: transaction.finalSnapshot.itemIdentifiers)
+        }
+    }
+
+    private func configure(_ cell: TabCardCell, for id: UUID) {
+        guard let tab = store.tabs.first(where: { $0.id == id }) else { return }
+        let preview = content?.preview(for: tab)
+        cell.configure(title: preview?.title ?? tab.title, path: tab.path, snapshot: preview?.snapshot, current: id == currentTabID) {
+            [weak self] in self?.shell?.closeTab(id)
         }
     }
 
@@ -148,6 +191,8 @@ final class TabSwitcherViewController: UIViewController {
             self?.shell?.openInNewTab(path)
         } openLocation: { [weak self] location in
             self?.shell?.openInNewTab(location: location)
+        } openFiles: { [weak self] id in
+            self?.shell?.openFilesFavorite(id, asNewTab: true)
         }
         let path = UIAction(title: String(localized: "Go to Path…")) { [weak self] _ in
             guard let self else { return }
@@ -158,68 +203,92 @@ final class TabSwitcherViewController: UIViewController {
         return destinations + FilaMenu.groups([path])
     }
 
+    private static let thumbnailAspect: CGFloat = 0.85
     static let cardCornerRadius = FilaUI.Spacing.large
 
-    /// The card thumbnail's height over width. `TabCardCell` sizes its image
-    /// view with it, and the container crops both the capture and the zoom
-    /// window to it, so a page shrinks onto exactly the pixels the thumbnail
-    /// shows of it.
-    static let thumbnailAspect: CGFloat = 0.85
-
-    /// The widest stretch of a page a thumbnail shows: about a phone's width.
-    /// A card is a few hundred points wide, and a full-width iPad page shrunk
-    /// into one draws its rows too small to read.
-    static let thumbnailPageWidth: CGFloat = 440
-
-    /// The width a thumbnail is drawn at: about the widest card at ordinary
-    /// text sizes.
-    static let thumbnailRenderWidth: CGFloat = 320
-
-    /// The largest `thumbnailAspect` rectangle inside `bounds`, no wider than
-    /// `thumbnailPageWidth`, anchored to its top and leading edges: the
-    /// region of the page a card's thumbnail displays of it. Leading rather
-    /// than centred because the safe-area rect is horizontally asymmetric
-    /// exactly where something sits beside the page — a sidebar column on
-    /// one side, a home-indicator inset on the other — and landscape
-    /// constrains the height, so a centred crop there starts mid-content and
-    /// reads as the preview sitting offset. Leading is the right edge in a
-    /// right-to-left language, where each row starts with its name.
-    static func thumbnailRegion(
-        in bounds: CGRect,
-        direction: UIUserInterfaceLayoutDirection,
-    ) -> CGRect {
-        var width = min(bounds.width, thumbnailPageWidth)
-        var height = width * thumbnailAspect
-        if height > bounds.height {
-            height = bounds.height
-            width = height / thumbnailAspect
+    func zoom(
+        id: UUID, navigation: UINavigationController, in container: UIView, opening: Bool,
+    ) -> UIViewPropertyAnimator? {
+        let page = navigation.view.convert(navigation.view.bounds, to: container)
+        guard !page.isEmpty, let index = dataSource.indexPath(for: id),
+              let attributes = collectionView.layoutAttributesForItem(at: index) else { return nil }
+        if opening, !collectionView.bounds.inset(by: collectionView.adjustedContentInset).contains(attributes.frame) {
+            collectionView.scrollToItem(at: index, at: .centeredVertically, animated: false)
+            collectionView.layoutIfNeeded()
         }
-        let x = direction == .rightToLeft ? bounds.maxX - width : bounds.minX
-        return CGRect(x: x, y: bounds.minY, width: width, height: height)
+        guard let cell = collectionView.cellForItem(at: index) as? TabCardCell,
+              let snapshot = cell.card.snapshot,
+              abs(snapshot.view.bounds.width - page.width) < 1, abs(snapshot.view.bounds.height - page.height) < 1 else { return nil }
+        cell.contentView.layoutIfNeeded()
+        let card = cell.card
+        let thumbnail = card.convert(card.bounds, to: container)
+        guard !thumbnail.isEmpty else { return nil }
+        if !opening {
+            guard let destination = TabPageSnapshot(navigation: navigation, afterScreenUpdates: true) else { return nil }
+            card.snapshot = destination
+        }
+
+        let corners = UIView()
+        corners.backgroundColor = .white
+        corners.layer.cornerCurve = .continuous
+        corners.layer.cornerRadius = Self.cardCornerRadius
+        card.layer.cornerRadius = 0
+        card.mask = corners
+        card.isZooming = true
+        container.addSubview(card)
+        card.returningNavigation = opening ? nil : navigation
+        card.isUserInteractionEnabled = !opening
+        collectionView.isUserInteractionEnabled = false
+
+        func layout(inGrid: Bool) {
+            let frame = inGrid ? thumbnail : page
+            let scale = frame.width / thumbnail.width
+            card.bounds = CGRect(x: 0, y: 0, width: thumbnail.width, height: frame.height / scale)
+            card.center = CGPoint(x: frame.midX, y: frame.midY)
+            card.transform = CGAffineTransform(scaleX: scale, y: scale)
+            card.layoutWindow(expanded: !inGrid)
+            corners.bounds = card.bounds
+            corners.center = CGPoint(x: card.bounds.midX, y: card.bounds.midY)
+            collectionView.transform = inGrid ? .identity : CGAffineTransform(scaleX: 0.88, y: 0.88)
+        }
+
+        let fullSize = page.size.applying(CGAffineTransform(scaleX: thumbnail.width / page.width, y: thumbnail.width / page.width))
+        let edgeToEdge = CGAffineTransform(scaleX: 1 + 2 * Self.cardCornerRadius / fullSize.width,
+                                           y: 1 + 2 * Self.cardCornerRadius / fullSize.height)
+        layout(inGrid: !opening)
+        corners.transform = opening ? edgeToEdge : .identity
+        let animator = UIViewPropertyAnimator(duration: 0.38, dampingRatio: 1)
+        animator.addAnimations {
+            layout(inGrid: opening)
+            UIView.animateKeyframes(withDuration: 0.38, delay: 0) {
+                UIView.addKeyframe(withRelativeStartTime: opening ? 0 : 0.78, relativeDuration: 0.22) {
+                    corners.transform = opening ? .identity : edgeToEdge
+                }
+            }
+        }
+        animator.addCompletion { _ in
+            card.mask = nil
+            card.returningNavigation = nil
+            if !opening { card.snapshot = snapshot }
+            self.collectionView.transform = .identity
+            self.collectionView.isUserInteractionEnabled = true
+            cell.installCard()
+        }
+        return animator
     }
 
-    /// The frame of the card's page thumbnail — not the whole card, whose
-    /// header sits above it — in `target`'s coordinates, for the container's
-    /// zoom. Nil when the card is off screen — or, with `scrollingIntoView`,
-    /// when a non-animated scroll still cannot show it.
-    func cardFrame(for id: UUID, in target: UIView, scrollingIntoView: Bool) -> CGRect? {
+    func prepare(deferring id: UUID?) {
         loadViewIfNeeded()
-        view.layoutIfNeeded()
-        guard let indexPath = dataSource.indexPath(for: id),
-              let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return nil }
-        var visible = collectionView.bounds.inset(by: collectionView.adjustedContentInset)
-        if scrollingIntoView, !visible.contains(frame) {
-            collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
-            collectionView.layoutIfNeeded()
-            visible = collectionView.bounds.inset(by: collectionView.adjustedContentInset)
+        deferred = id
+        apply(animated: false)
+        for case let cell as TabCardCell in collectionView.visibleCells {
+            guard let index = collectionView.indexPath(for: cell), let id = dataSource.itemIdentifier(for: index) else { continue }
+            configure(cell, for: id)
         }
-        guard visible.intersects(frame),
-              let cell = collectionView.cellForItem(at: indexPath) as? TabCardCell else { return nil }
-        cell.layoutIfNeeded()
-        return cell.convert(cell.previewFrame, to: target)
     }
 
     @objc private func tabsChanged() {
+        guard content?.isShowingOverview == true else { return }
         apply(animated: true)
     }
 
@@ -252,22 +321,32 @@ final class TabSwitcherViewController: UIViewController {
                 (collectionView.cellForItem(at: indexPath) as? TabCardCell)?.veil(true)
             }
         }
-        dataSource.apply(snapshot, animatingDifferences: animated)
+        if snapshot.itemIdentifiers != dataSource.snapshot().itemIdentifiers || dataSource.snapshot().numberOfSections == 0 {
+            dataSource.apply(snapshot, animatingDifferences: animated)
+        }
     }
 
     @objc private func reorder(_ gesture: UILongPressGestureRecognizer) {
+        let finger = gesture.location(in: collectionView)
         switch gesture.state {
         case .began:
-            guard let indexPath = collectionView.indexPathForItem(
-                at: gesture.location(in: collectionView),
-            ) else { return }
-            collectionView.beginInteractiveMovementForItem(at: indexPath)
+            guard let indexPath = collectionView.indexPathForItem(at: finger),
+                  let center = collectionView.layoutAttributesForItem(at: indexPath)?.center,
+                  collectionView.beginInteractiveMovementForItem(at: indexPath) else { return }
+            reorderGrabOffset = CGPoint(x: center.x - finger.x, y: center.y - finger.y)
         case .changed:
-            collectionView.updateInteractiveMovementTargetPosition(gesture.location(in: collectionView))
+            guard let offset = reorderGrabOffset else { return }
+            collectionView.updateInteractiveMovementTargetPosition(CGPoint(x: finger.x + offset.x, y: finger.y + offset.y))
         case .ended:
+            guard reorderGrabOffset != nil else { return }
+            reorderGrabOffset = nil
             collectionView.endInteractiveMovement()
-        default:
+        case .cancelled, .failed:
+            guard reorderGrabOffset != nil else { return }
+            reorderGrabOffset = nil
             collectionView.cancelInteractiveMovement()
+        default:
+            break
         }
     }
 }
@@ -334,68 +413,123 @@ private final class TabGridLayout: UICollectionViewCompositionalLayout {
     }
 }
 
-private final class TabCardCell: UICollectionViewCell {
-    private let titleLabel = UILabel()
-    private let imageView = UIImageView()
-    private let closeButton = UIButton(type: .system)
-    private var onClose: (() -> Void)?
-
-    /// Where the page thumbnail sits, in the cell's coordinates.
-    var previewFrame: CGRect {
-        imageView.convert(imageView.bounds, to: self)
+private final class TabCardView: UIView {
+    var isZooming = false
+    let closeButton = UIButton(type: .system)
+    weak var returningNavigation: UINavigationController?
+    private let placeholder = UIStackView()
+    private let placeholderTitle = UILabel()
+    private let outline = UIView()
+    var snapshot: TabPageSnapshot? {
+        didSet {
+            guard oldValue !== snapshot else { return }
+            if oldValue?.view.superview === self { oldValue?.view.removeFromSuperview() }
+            if let snapshot { insertSubview(snapshot.view, belowSubview: closeButton) }
+            placeholder.isHidden = snapshot != nil
+            setNeedsLayout()
+        }
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        contentView.backgroundColor = .secondarySystemGroupedBackground
-        contentView.layer.cornerRadius = TabSwitcherViewController.cardCornerRadius
-        contentView.clipsToBounds = true
+        clipsToBounds = true
+        layer.cornerCurve = .continuous
+        backgroundColor = .secondarySystemGroupedBackground
+        let folder = UIImageView(image: FilePresentation.image(for: .artwork("folder")))
+        folder.contentMode = .scaleAspectFit
+        folder.snp.makeConstraints { $0.size.equalTo(40) }
+        placeholderTitle.font = .preferredFont(forTextStyle: .subheadline)
+        placeholderTitle.adjustsFontForContentSizeCategory = true
+        placeholderTitle.textColor = .label
+        placeholderTitle.textAlignment = .center
+        placeholderTitle.lineBreakMode = .byTruncatingTail
+        placeholder.axis = .vertical
+        placeholder.alignment = .center
+        placeholder.spacing = 8
+        placeholder.accessibilityElementsHidden = true
+        placeholder.isUserInteractionEnabled = false
+        placeholder.addArrangedSubview(folder)
+        placeholder.addArrangedSubview(placeholderTitle)
+        placeholderTitle.snp.makeConstraints { $0.width.equalTo(placeholder) }
+        addSubview(placeholder)
+        placeholder.snp.makeConstraints {
+            $0.centerY.equalToSuperview()
+            $0.leading.trailing.equalToSuperview().inset(12)
+        }
+        addSubview(closeButton)
+        let inset = FilaUI.minimumTapTarget - 2 * TabSwitcherViewController.cardCornerRadius
+        var close = UIButton.Configuration.plain()
+        close.contentInsets = .init(top: 0, leading: inset, bottom: inset, trailing: 0)
+        close.image = UIImage(systemName: "xmark.circle.fill")
+        close.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17.5)
+            .applying(UIImage.SymbolConfiguration(paletteColors: [.secondaryLabel, .secondarySystemFill]))
+        closeButton.configuration = close
+        closeButton.accessibilityLabel = String(localized: "Close Tab")
+        closeButton.snp.makeConstraints {
+            $0.top.trailing.equalToSuperview()
+            $0.size.equalTo(FilaUI.minimumTapTarget)
+        }
+        outline.isUserInteractionEnabled = false
+        outline.layer.cornerCurve = .continuous
+        addSubview(outline)
+    }
 
-        // One line: the thumbnail already shows where the tab is, and a path
-        // under every title was more to read than the grid could carry.
-        titleLabel.do {
-            $0.font = .preferredFont(forTextStyle: .headline)
-            $0.adjustsFontForContentSizeCategory = true
-            $0.lineBreakMode = .byTruncatingMiddle
-        }
-        closeButton.do {
-            $0.setImage(UIImage(systemName: "xmark"), for: .normal)
-            // The same text style as the title beside it, so the glyph reads
-            // as part of the header line rather than a control floating over it.
-            $0.setPreferredSymbolConfiguration(.init(textStyle: .headline), forImageIn: .normal)
-            $0.tintColor = .secondaryLabel
-            $0.addTarget(self, action: #selector(close), for: .touchUpInside)
-        }
-        let header = UIStackView(arrangedSubviews: [titleLabel, closeButton]).then {
-            $0.alignment = .center
-            $0.spacing = FilaUI.Spacing.compact
-            $0.isLayoutMarginsRelativeArrangement = true
-            $0.directionalLayoutMargins = .init(
-                top: FilaUI.Spacing.small,
-                leading: FilaUI.Spacing.medium,
-                bottom: FilaUI.Spacing.small,
-                trailing: FilaUI.Spacing.compact,
-            )
-        }
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("not supported")
+    }
 
-        imageView.do {
-            $0.backgroundColor = .tertiarySystemGroupedBackground
-            $0.tintColor = .tertiaryLabel
-            $0.clipsToBounds = true
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if !isZooming { layoutWindow(expanded: false) }
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard isZooming else { return super.hitTest(point, with: event) }
+        guard let navigation = returningNavigation, !navigation.isToolbarHidden, let toolbar = navigation.toolbar,
+              let window, let screen = window.layer.presentation(),
+              let preview = snapshot?.view.layer.presentation() else { return nil }
+        let visiblePoint = preview.convert(convert(point, to: window), from: screen)
+        let target = toolbar.hitTest(convert(point, to: toolbar), with: event)
+        guard let target, toolbar.hitTest(toolbar.convert(visiblePoint, from: navigation.view), with: event) === target else { return nil }
+        return target
+    }
+
+    func layoutWindow(expanded: Bool) {
+        guard !bounds.isEmpty else { return }
+        if let snapshot {
+            let full = snapshot.view.bounds
+            let preview = snapshot.previewBounds
+            let scale = expanded ? bounds.width / full.width : max(bounds.width / min(440, preview.width), bounds.height / preview.height)
+            let x = effectiveUserInterfaceLayoutDirection == .rightToLeft ? preview.maxX - bounds.width / scale : preview.minX
+            let origin = expanded ? CGPoint.zero : CGPoint(x: x, y: preview.minY)
+            snapshot.view.transform = CGAffineTransform(scaleX: scale, y: scale)
+            snapshot.view.center = CGPoint(x: (full.midX - origin.x) * scale, y: (full.midY - origin.y) * scale)
         }
-        let stack = UIStackView(arrangedSubviews: [header, imageView])
-        stack.axis = .vertical
-        contentView.addSubview(stack)
-        stack.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-        imageView.snp.makeConstraints { make in
-            make.height.equalTo(imageView.snp.width)
-                .multipliedBy(TabSwitcherViewController.thumbnailAspect)
-        }
-        closeButton.snp.makeConstraints { make in
-            make.size.equalTo(FilaUI.minimumTapTarget)
-        }
+        closeButton.alpha = expanded ? 0 : 1
+        outline.layer.cornerRadius = TabSwitcherViewController.cardCornerRadius
+        outline.frame = bounds
+        outline.alpha = expanded ? 0 : 1
+    }
+
+    func setPlaceholderTitle(_ title: String) {
+        placeholderTitle.text = FilePresentation.visibleName(title)
+    }
+
+    func setBorder(current: Bool) {
+        outline.layer.borderWidth = current ? 2 : 1
+        outline.layer.borderColor = (current ? tintColor : UIColor.separator).resolvedColor(with: traitCollection).cgColor
+    }
+}
+
+private final class TabCardCell: UICollectionViewCell {
+    let card = TabCardView()
+    private var onClose: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        installCard()
+        card.closeButton.addTarget(self, action: #selector(close), for: .touchUpInside)
         isAccessibilityElement = true
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: String(localized: "Close Tab")) { [weak self] _ in
@@ -410,10 +544,26 @@ private final class TabCardCell: UICollectionViewCell {
         fatalError("not supported")
     }
 
-    func configure(title: String, path: String, image: UIImage?, current: Bool, onClose: @escaping () -> Void) {
-        titleLabel.text = title
-        imageView.image = image ?? FilePresentation.image(for: .artwork("folder"))
-        imageView.contentMode = image == nil ? .center : .scaleAspectFill
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard card.superview === contentView, !card.isZooming, card.transform.isIdentity else { return }
+        card.frame = contentView.bounds
+    }
+
+    func installCard() {
+        contentView.addSubview(card)
+        card.isZooming = false
+        card.transform = .identity
+        card.layer.cornerRadius = TabSwitcherViewController.cardCornerRadius
+        card.frame = contentView.bounds
+        card.isUserInteractionEnabled = true
+        card.setNeedsLayout()
+        card.layoutIfNeeded()
+    }
+
+    func configure(title: String, path: String, snapshot: TabPageSnapshot?, current: Bool, onClose: @escaping () -> Void) {
+        card.snapshot = snapshot
+        card.setPlaceholderTitle(title)
         self.onClose = onClose
         accessibilityLabel = title + ", " + path
         setCurrent(current)
@@ -422,19 +572,12 @@ private final class TabCardCell: UICollectionViewCell {
     func setCurrent(_ current: Bool) {
         accessibilityValue = current ? String(localized: "Current Tab") : nil
         accessibilityTraits = current ? [.button, .selected] : [.button]
-        updateBorder()
+        card.setBorder(current: current)
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        updateBorder()
-    }
-
-    private func updateBorder() {
-        let current = accessibilityTraits.contains(.selected)
-        contentView.layer.borderWidth = current ? 2 : 1
-        contentView.layer.borderColor = (current ? tintColor : UIColor.separator)
-            .resolvedColor(with: traitCollection).cgColor
+        card.setBorder(current: accessibilityTraits.contains(.selected))
     }
 
     @objc private func close() {

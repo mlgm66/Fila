@@ -7,157 +7,98 @@ import SnapKit
 import Then
 import UIKit
 
-/// Every level edits one document. Navigating a dictionary never creates a
-/// second copy that could overwrite changes made at another level.
 final class PropertyListEditorViewController: TabContentViewController {
-    private final class Document {
-        enum Source {
-            case file(FileDetails, DescriptorFile, any LocalFileAccess)
-            case readOnly(PropertyListValue)
-        }
+    private typealias Row = PropertyListOutline.Row
 
-        let source: Source
-        var root: PropertyListValue?
-        var format: PropertyListSerialization.PropertyListFormat = .binary
-        var saved: (PropertyListValue, PropertyListSerialization.PropertyListFormat)?
-        var hasUnsavedChanges = false
-        var isSaving = false
-        /// The file as it was read, or as the last save left it. See
-        /// `AtomicSave.save`.
-        var loadedIdentity: FileIdentity?
-        weak var rootController: PropertyListEditorViewController?
-
-        init(source: Source) {
-            self.source = source
-            if case let .file(_, file, _) = source {
-                loadedIdentity = file.identity
-            }
-        }
-
-        var isEditing: Bool {
-            saved != nil
-        }
-
-        /// The format it was read in, when that is one a save can write back.
-        /// `PropertyListSerialization` reads the old OpenStep text format but
-        /// cannot write it, so such a file is shown and never edited: a save
-        /// would fail, or quietly become XML that its reader may not take.
-        var isWritableFormat: Bool {
-            format != .openStep
-        }
-
-        var canEdit: Bool {
-            if case .file = source {
-                return root?.supportsEditing == true && isWritableFormat
-            }
-            return false
-        }
+    private enum Source {
+        case file(FileDetails, DescriptorFile, writeAccess: (any LocalFileAccess)?)
+        case readOnly(PropertyListValue)
     }
 
-    private struct Row {
-        let path: [PropertyListStep]
-        let label: String
-        let value: PropertyListValue
+    private let source: Source
+    private var usesFlatOutline: Bool {
+        if case .file = source { return true }
+        return false
     }
+    private var root: PropertyListValue?
+    private lazy var outline = PropertyListOutline(includesRoot: usesFlatOutline)
+    private var format = PropertyListSerialization.PropertyListFormat.binary
+    private var openStep: OpenStepPropertyList?
+    private var isStringsTable = false
+    private var loadedIdentity: FileIdentity?
+    private var saved: (root: PropertyListValue, format: PropertyListSerialization.PropertyListFormat, outline: PropertyListOutline)?
+    private var canEdit = false
+    private var isSaving = false
+    private weak var exitAlert: AlertViewController?
+    private weak var pendingEditor: PropertyListItemViewController?
 
-    private let document: Document
-    private let path: [PropertyListStep]
-    private let table = UITableView(frame: .zero, style: .insetGrouped)
+    private lazy var table = UITableView(frame: .zero, style: usesFlatOutline ? .plain : .insetGrouped)
     private var rows: [Row] = []
-    private lazy var menuItem: UIBarButtonItem = {
-        let item = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: UIMenu())
-        item.accessibilityLabel = String(localized: "More")
-        return item
-    }()
+    private lazy var saveItem = UIBarButtonItem(
+        title: String(localized: "Save"), style: .plain, target: self, action: #selector(save),
+    ).then { $0.isEnabled = false }
+    private lazy var backItem = NavigationBackButton.makeItem { [weak self] in
+        self?.leave()
+    }
 
-    private lazy var cancelItem: UIBarButtonItem = {
-        let item = UIBarButtonItem(
-            image: UIImage(systemName: "xmark"),
-            style: .plain,
-            target: self,
-            action: #selector(cancelEditing),
-        )
-        item.accessibilityLabel = String(localized: "Cancel")
-        return item
-    }()
-
-    private lazy var backItem: UIBarButtonItem = {
-        let item = UIBarButtonItem(
-            image: UIImage(systemName: "chevron.backward"),
-            style: .plain,
-            target: self,
-            action: #selector(goBackOneLevel),
-        )
-        item.accessibilityLabel = String(localized: "Back")
-        return item
-    }()
-
-    init(details: FileDetails, file: DescriptorFile, link: any LocalFileAccess) {
-        document = Document(source: .file(details, file, link))
-        path = []
+    init(details: FileDetails, file: DescriptorFile, link: any LocalFileAccess, canWrite: Bool) {
+        source = .file(details, file, writeAccess: canWrite ? link : nil)
+        loadedIdentity = file.identity
         super.init(nibName: nil, bundle: nil)
         title = URL(fileURLWithPath: details.path).lastPathComponent
-        document.rootController = self
-        prepareBarItems()
     }
 
     init(title: String, value: PropertyListValue) {
-        document = Document(source: .readOnly(value))
-        path = []
+        source = .readOnly(value)
         super.init(nibName: nil, bundle: nil)
         self.title = title
-        document.rootController = self
-        prepareBarItems()
-    }
-
-    private init(document: Document, row: Row) {
-        self.document = document
-        path = row.path
-        super.init(nibName: nil, bundle: nil)
-        title = row.label
-        prepareBarItems()
     }
 
     @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) is not used")
-    }
+    required init?(coder _: NSCoder) { fatalError("init(coder:) is not used") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = usesFlatOutline ? .systemBackground : .systemGroupedBackground
         table.do {
             $0.delegate = self
             $0.dataSource = self
-            $0.register(UITableViewCell.self, forCellReuseIdentifier: "Row")
+            if usesFlatOutline {
+                $0.register(PropertyListOutlineCell.self, forCellReuseIdentifier: "Row")
+                $0.backgroundColor = .systemBackground
+            } else {
+                $0.register(UITableViewCell.self, forCellReuseIdentifier: "StandardRow")
+            }
         }
         view.addSubview(table)
-        table.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-        if document.root == nil {
-            load()
-        }
+        table.snp.makeConstraints { make in make.edges.equalToSuperview() }
+        load()
         refresh()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        refresh()
-        (navigationController ?? parent ?? self).presentationController?.delegate = self
+        refreshBarItems()
+        if canEdit {
+            (navigationController ?? parent ?? self).presentationController?.delegate = self
+        }
     }
 
     private func load() {
-        switch document.source {
+        switch source {
         case let .readOnly(value):
-            document.root = value
-        case let .file(_, file, _):
+            root = value
+        case let .file(details, file, link):
             do {
                 let data = try file.readAll(limit: ViewerLimits.propertyListByteCount)
-                var format = PropertyListSerialization.PropertyListFormat.binary
                 let object = try PropertyListBudget.parse(data, format: &format)
-                document.root = PropertyListValue(object)
-                document.format = format
+                let value = PropertyListValue(object)
+                root = value
+                if format == .openStep {
+                    openStep = OpenStepPropertyList(data: data, isDictionary: object is [String: Any])
+                }
+                isStringsTable = (details.path as NSString).pathExtension.lowercased() == "strings" && object is [String: String]
+                canEdit = link != nil && value.supportsEditing
             } catch {
                 table.backgroundView = StatusView(content: .message(
                     symbol: "exclamationmark.triangle",
@@ -169,427 +110,335 @@ final class PropertyListEditorViewController: TabContentViewController {
     }
 
     private func refresh() {
-        rebuild()
-        if document.rootController !== self {
-            document.rootController?.refreshBarItems()
+        if let root {
+            rows = outline.rows(for: root)
+            table.backgroundView = rows.isEmpty ? StatusView(content: .message(
+                symbol: "list.bullet", title: String(localized: "No Entries"), detail: nil,
+            )) : nil
+            table.reloadData()
         }
-        refreshBarItems()
-    }
-
-    private func prepareBarItems() {
         refreshBarItems()
     }
 
     private func refreshBarItems() {
-        let editing = document.isEditing
-        cancelItem.isEnabled = !document.isSaving
-        table.isUserInteractionEnabled = !document.isSaving
-        // A native Back history menu can skip the guarded document root.
-        // Dirty nested levels therefore offer only a single-level Back.
-        let guardedBack = !path.isEmpty && (document.hasUnsavedChanges || document.isSaving)
-        let hidesBackButton = path.isEmpty && editing || guardedBack
-        if navigationItem.hidesBackButton != hidesBackButton {
-            navigationItem.hidesBackButton = hidesBackButton
-            navigationItem.leftBarButtonItem = path.isEmpty && editing ? cancelItem : guardedBack ? backItem : nil
-            shell?.configureSidebarButton(for: self, leadingItems: navigationItem.leftBarButtonItems ?? [])
+        let guarded = saved != nil || pendingEditor != nil || isSaving
+        saveItem.isEnabled = saved != nil && !isSaving
+        backItem.isEnabled = !isSaving
+        table.isUserInteractionEnabled = !isSaving
+        if navigationItem.hidesBackButton != guarded {
+            navigationItem.hidesBackButton = guarded
+            navigationItem.leftBarButtonItem = guarded ? backItem : nil
+            isModalInPresentation = guarded
         }
-        backItem.isEnabled = !document.isSaving
-        isModalInPresentation = document.hasUnsavedChanges || document.isSaving
-        navigationController?.isModalInPresentation = isModalInPresentation
-        navigationController?.interactivePopGestureRecognizer?.isEnabled =
-            !document.isSaving && (!path.isEmpty || !document.hasUnsavedChanges)
+        trailingNavigationItems = canEdit ? [saveItem] : []
         if let container = parent as? ViewerContainerViewController {
-            trailingNavigationItems = []
-            container.childMenuElements = menuElements()
-            container.confirmReplacement = { [weak self] prepareToPresent, replace in
-                self?.confirmLeaving(replace, prepareToPresent: prepareToPresent)
+            container.childMenuElements = formatMenu()
+            container.confirmReplacement = { [weak self] prepare, replace in
+                self?.confirmLeaving(replace, prepareToPresent: prepare)
             }
             container.refreshBarItems()
-        } else {
-            let owner = document.rootController?.parent as? ViewerContainerViewController
-            let elements = FilaMenu.groups(menuElements())
-                + (owner?.fileMenuElements(presenting: self) ?? [])
-                + [settingsMenuElement]
-            menuItem.menu = UIMenu(children: elements)
-            menuItem.isEnabled = !document.isSaving
-            trailingNavigationItems = [menuItem]
         }
     }
 
-    private func menuElements() -> [UIMenuElement] {
-        guard document.canEdit else { return [] }
-        guard document.isEditing else {
-            return [UIAction(title: String(localized: "Edit"), image: UIImage(systemName: "pencil")) { [weak self] _ in
-                self?.startEditing()
-            }]
-        }
-        let save = UIAction(
-            title: String(localized: "Save"),
-            image: UIImage(systemName: "checkmark"),
-            attributes: document.hasUnsavedChanges && !document.isSaving ? [] : .disabled,
-        ) { [weak self] _ in self?.save() }
-        let actions = [
+    private func formatMenu() -> [UIMenuElement] {
+        guard canEdit else { return [] }
+        let formats = [
             (String(localized: "Save as Binary"), PropertyListSerialization.PropertyListFormat.binary),
             (String(localized: "Save as XML"), PropertyListSerialization.PropertyListFormat.xml),
-        ].map { title, format in
-            UIAction(
-                title: title,
-                attributes: document.isSaving ? .disabled : [],
-                state: document.format == format ? .on : .off,
-            ) { [weak self] _ in
-                guard let self, !self.document.isSaving, document.format != format else { return }
-                document.format = format
-                document.hasUnsavedChanges = true
-                refresh()
-            }
-        }
-        let format = UIMenu(
+        ]
+        return [UIMenu(
             title: String(localized: "Format"),
             image: UIImage(systemName: "doc.badge.gearshape"),
-            children: actions,
-        )
-        return [save, format]
+            options: .singleSelection,
+            children: formats.map { label, choice in
+                UIAction(title: label, attributes: isSaving ? .disabled : [], state: choice == format ? .on : .off) { [weak self] _ in
+                    guard let self, !isSaving, let root, format != choice else { return }
+                    if saved == nil { saved = (root, format, outline) }
+                    format = choice
+                    refreshBarItems()
+                }
+            },
+        )]
     }
 
-    private func rebuild() {
-        guard let value = document.root?.value(at: path) else { return }
-        switch value {
-        case let .dictionary(pairs):
-            rows = pairs.map { Row(path: path + [.key($0.key)], label: $0.key, value: $0.value) }
-        case let .array(items):
-            rows = items.enumerated().map {
-                Row(path: path + [.index($0.offset)], label: String($0.offset), value: $0.element)
-            }
-        default:
-            rows = [Row(path: path, label: String(localized: "Value"), value: value)]
-        }
-        table.reloadWithAnimation()
-        if rows.isEmpty {
-            table.backgroundView = StatusView(content: .message(
-                symbol: "list.bullet",
-                title: String(localized: "No Entries"),
-                detail: nil,
-            ))
-        } else {
-            table.backgroundView = nil
-        }
-    }
-
-    private func startEditing() {
-        guard document.canEdit, let root = document.root else { return }
-        document.saved = (root, document.format)
-        refresh()
-    }
-
-    @objc private func cancelEditing() {
+    private func leave() {
         confirmLeaving { [weak self] in
-            guard let self else { return }
-            refresh()
+            guard let self, let navigationController,
+                  navigationController.topViewController === (parent as? ViewerContainerViewController ?? self as UIViewController)
+            else { return }
+            navigationController.popViewController(animated: true)
         }
     }
 
-    @objc private func goBackOneLevel() {
-        guard !document.isSaving else { return }
-        navigationController?.popViewController(animated: true)
-    }
-
-    /// Leaving offers cancellation or discarding. Saving stays in the editor,
-    /// so dismissing this prompt never writes the document.
     private func confirmLeaving(_ leave: @escaping () -> Void, prepareToPresent: () -> Void = {}) {
-        if let visible = navigationController?.topViewController as? PropertyListEditorViewController,
-           visible !== self, visible.document === document
-        {
-            visible.confirmLeaving(leave, prepareToPresent: prepareToPresent)
-            return
-        }
-        guard !document.isSaving else { return }
-        guard document.hasUnsavedChanges else {
-            document.saved = nil
-            refresh()
+        guard !isSaving, exitAlert == nil else { return }
+        guard saved != nil || pendingEditor != nil else {
             leave()
             return
         }
         prepareToPresent()
-        let alert = AlertViewController(
-            title: String.LocalizationValue("Unsaved Changes"),
-            message: String.LocalizationValue("Leaving now discards your changes. The file on disk is unchanged."),
-        ) { [weak self] context in
-            context.addAction(title: String.LocalizationValue("Cancel")) {
-                context.dispose()
+        let alert = FilaAlertViewController.discardChanges { [weak self] in
+            guard let self else { return }
+            if let saved = self.saved {
+                self.root = saved.root
+                self.format = saved.format
+                self.outline = saved.outline
+                self.saved = nil
             }
-            context.addAction(title: String.LocalizationValue("Discard"), attribute: .accent) {
-                context.dispose {
-                    guard let self else { return }
-                    if let (root, format) = self.document.saved {
-                        self.document.root = root
-                        self.document.format = format
-                    }
-                    self.document.saved = nil
-                    self.document.hasUnsavedChanges = false
-                    self.refresh()
-                    leave()
-                }
-            }
+            self.pendingEditor?.discardInput()
+            self.pendingEditor = nil
+            self.refresh()
+            leave()
         }
-        present(alert, animated: true)
+        exitAlert = alert
+        presentDiscardPrompt(alert)
     }
 
-    private func apply(_ transform: (PropertyListValue) -> PropertyListValue) {
-        guard document.isEditing, !document.isSaving, let root = document.root else { return }
+    @discardableResult
+    private func apply(
+        _ transform: (PropertyListValue) -> PropertyListValue,
+        updateOutline: (inout PropertyListOutline) -> Void = { _ in },
+    ) -> Bool {
+        guard canEdit, !isSaving, let root else { return false }
         let changed = transform(root)
         do {
             try PropertyListBudget.validate(changed.foundationObject)
-            document.root = changed
-            document.hasUnsavedChanges = true
+            if saved == nil { saved = (root, format, outline) }
+            self.root = changed
+            updateOutline(&outline)
             refresh()
+            return true
         } catch {
+            refresh()
             showError(FailureMessage.text(for: error))
+            return false
         }
     }
 
-    /// Booleans are the row's own switch, not a card: a value with two states
-    /// and no confirmation to make has nothing to ask.
-    private func edit(_ row: Row) {
-        guard document.isEditing, !document.isSaving else { return }
-        guard row.value.editableText != nil else { return }
-        let alert = AlertInputViewController(
-            title: .init(row.label),
-            message: .init(row.value.typeName),
-            placeholder: String.LocalizationValue("Value"),
-            text: row.value.editableText ?? "",
-            doneButtonText: String.LocalizationValue("Done"),
-        ) { [weak self] text in
-            guard let self else { return }
-            guard let value = Self.reinterpret(text, like: row.value) else {
-                showError(String(localized: "Enter a valid number for this value."))
-                return
-            }
-            guard text != row.value.editableText else { return }
-            apply { $0.replacing(row.path, with: value) }
-        }
-        present(alert, animated: true)
+    func value(at path: PropertyListOutline.Path) -> PropertyListValue? {
+        root?.value(at: path)
     }
 
-    private static func reinterpret(_ text: String, like original: PropertyListValue) -> PropertyListValue? {
-        switch original {
-        case .string: .string(text)
-        case .integer: Int64(text).map(PropertyListValue.integer)
-        case .real: Double(text).flatMap { $0.isFinite ? .real($0) : nil }
-        default: nil
+    func editableKinds(isRoot: Bool) -> [PropertyListEntryKind] {
+        if isStringsTable { return isRoot ? [.dictionary] : [.string] }
+        if format == .openStep { return [.string, .array, .dictionary] }
+        return PropertyListEntryKind.allCases
+    }
+
+    func setPendingInput(_ pending: Bool, from editor: PropertyListItemViewController) {
+        if pending {
+            pendingEditor = editor
+        } else if pendingEditor === editor {
+            pendingEditor = nil
+        }
+        refreshBarItems()
+    }
+
+    func updateItem(
+        at path: PropertyListOutline.Path, name: String?, value: PropertyListValue?, resetsChildren: Bool = false,
+    ) -> Bool {
+        guard self.value(at: path) != nil else { return false }
+        if let value, let kind = PropertyListEntryKind(value: value),
+           !editableKinds(isRoot: path.isEmpty).contains(kind) { return false }
+        return apply { root in
+            let updated = value.map { root.replacing(path, with: $0) } ?? root
+            return name.map { updated.renaming(path, to: $0) } ?? updated
+        } updateOutline: { outline in
+            if resetsChildren { outline.collapseBranch(path) }
+            if let name { outline.rename(path, to: name) }
         }
     }
 
-    private func rename(_ row: Row) {
-        guard case .key = row.path.last else { return }
-        let alert = AlertInputViewController(
-            title: String.LocalizationValue("Rename Key"),
-            message: String.LocalizationValue("Keys in the same dictionary must be unique."),
-            placeholder: String.LocalizationValue("Key"),
-            text: row.label,
-            doneButtonText: String.LocalizationValue("Done"),
-        ) { [weak self] name in
-            guard let self, !name.isEmpty, name != row.label else { return }
-            let sibling = Array(row.path.dropLast()) + [.key(name)]
-            guard document.root?.value(at: sibling) == nil else {
+    func removeItem(at path: PropertyListOutline.Path) -> Bool {
+        guard !path.isEmpty, value(at: path) != nil else { return false }
+        return apply { $0.replacing(path, with: nil) } updateOutline: { $0.remove(path) }
+    }
+
+    func showItem(at path: PropertyListOutline.Path, from presenter: UIViewController) {
+        guard canEdit, !isSaving, value(at: path) != nil,
+              let navigation = presenter.navigationController,
+              navigation.topViewController === presenter,
+              navigation.transitionCoordinator == nil else { return }
+        navigation.pushViewController(PropertyListItemViewController(document: self, path: path), animated: true)
+    }
+
+    func addEntry(at path: PropertyListOutline.Path, from presenter: UIViewController, completion: @escaping () -> Void) {
+        guard canEdit, !isSaving, let container = value(at: path), container.isContainer else { return }
+        let title = path.isEmpty ? PropertyListOutline.rootLabel : path.map(PropertyListOutline.label).joined(separator: " › ")
+        let choices = editableKinds(isRoot: false)
+        let form = PropertyListEntryViewController(destination: title, container: container, choices: choices) { [weak self] key, value in
+            guard let self, let current = self.value(at: path), current.isContainer else { return }
+            if case .dictionary = current, current[.key(key)] != nil {
                 showError(String(localized: "A key with this name already exists. Choose a different name."))
                 return
             }
-            apply { $0.renaming(row.path, to: name) }
+            guard let kind = PropertyListEntryKind(value: value),
+                  editableKinds(isRoot: false).contains(kind) else { return }
+            guard apply({ $0.inserting(value, key: key, into: path) }, updateOutline: { $0.expand(path) }) else { return }
+            completion()
         }
-        present(alert, animated: true)
-    }
-
-    /// Choosing the type is a menu: five types and a way out never fit an alert
-    /// card. Titles come from `typeName`, so the picker adds no new strings.
-    private func addEntryMenu(for row: Row) -> UIMenu {
-        let types: [(value: PropertyListValue, symbol: String)] = [
-            (.string(""), "textformat"),
-            (.integer(0), "number"),
-            (.boolean(false), "switch.2"),
-            (.array([]), "list.number"),
-            (.dictionary([]), "list.bullet.indent"),
-        ]
-        return UIMenu(
-            title: String(localized: "Add Entry"),
-            image: UIImage(systemName: "plus"),
-            children: types.map { value, symbol in
-                UIAction(title: value.typeName, image: UIImage(systemName: symbol)) { [weak self] _ in
-                    self?.addEntry(value, to: row)
-                }
-            },
-        )
-    }
-
-    /// The type is already chosen; a dictionary still needs a key for it, and
-    /// an array does not.
-    private func addEntry(_ value: PropertyListValue, to row: Row) {
-        guard row.value.isContainer else { return }
-        guard case .dictionary = row.value else {
-            apply { $0.inserting(value, key: "", into: row.path) }
-            return
-        }
-        let alert = AlertInputViewController(
-            title: String.LocalizationValue("Add Entry"),
-            message: String.LocalizationValue("Keys in the same dictionary must be unique."),
-            placeholder: String.LocalizationValue("Key"),
-            text: "",
-        ) { [weak self] key in
-            guard let self, !key.isEmpty else { return }
-            guard document.root?.value(at: row.path + [.key(key)]) == nil else {
-                showError(String(localized: "A key with this name already exists. Choose a different name."))
-                return
-            }
-            apply { $0.inserting(value, key: key, into: row.path) }
-        }
-        present(alert, animated: true)
+        presenter.presentAsSheet(UINavigationController(rootViewController: form))
     }
 
     private func showError(_ message: String) {
-        presentMessage(String(localized: "Unable to Make This Change"), message: message)
+        TopPresenter.whenReady(from: self) {
+            $0.presentMessage(String(localized: "Unable to Make This Change"), message: message)
+        }
     }
 
-    private func save() {
-        guard document.canEdit, !document.isSaving, let root = document.root,
-              case let .file(details, _, link) = document.source else { return }
-        document.isSaving = true
-        refresh()
-        let format = document.format
-        let loaded = document.loadedIdentity
+    @objc private func save() {
+        guard saved != nil, canEdit, !isSaving, let root,
+              case let .file(details, _, link?) = source else { return }
+        isSaving = true
+        refreshBarItems()
+        let format = format
+        let loaded = loadedIdentity
         Task { [weak self] in
             guard let self else { return }
             do {
-                let data = try PropertyListBudget.serialize(root.foundationObject, format: format)
-                // The screen's path may be a link: the save lands on the file
-                // it leads to, and the link stays a link.
+                let data = try PropertyListBudget.serialize(root.foundationObject, format: format, openStep: openStep)
                 switch try await AtomicSave.save(data, to: details.path, expecting: loaded, link: link, from: self) {
                 case let .saved(written):
-                    document.loadedIdentity = written
-                    document.saved = nil
-                    document.hasUnsavedChanges = false
+                    loadedIdentity = written
+                    saved = nil
                 case .kept:
                     break
                 }
-                document.isSaving = false
-                refresh()
+                isSaving = false
+                refreshBarItems()
             } catch {
-                document.isSaving = false
-                refresh()
+                isSaving = false
+                refreshBarItems()
                 showError(FailureMessage.text(for: error, whileWriting: true))
             }
         }
     }
-}
 
-extension PropertyListEditorViewController: UITableViewDataSource, UITableViewDelegate {
-    func tableView(_: UITableView, numberOfRowsInSection _: Int) -> Int {
-        rows.count
+    private func toggleBranch(at indexPath: IndexPath) {
+        guard let root else { return }
+        let path = rows[indexPath.row].path
+        outline.toggle(path)
+        let nextRows = outline.rows(for: root)
+        let delta = nextRows.count - rows.count
+        if let cell = table.cellForRow(at: indexPath) {
+            let expanded = outline.expanded.contains(path)
+            if let cell = cell as? PropertyListOutlineCell {
+                cell.configureDisclosure(isContainer: true, expanded: expanded)
+            } else if var content = cell.contentConfiguration as? UIListContentConfiguration {
+                configureStandardDisclosure(on: cell, content: &content, expanded: expanded)
+                cell.contentConfiguration = content
+            }
+        }
+        guard delta != 0 else { return }
+
+        let first = indexPath.row + 1
+        let changed = (first ..< first + abs(delta)).map { IndexPath(row: $0, section: indexPath.section) }
+        let oldNext = first + max(0, -delta)
+        let newNext = first + max(0, delta)
+        let refreshNext = oldNext < rows.count && newNext < nextRows.count
+            && rows[oldNext].context != nextRows[newNext].context
+        let animation: UITableView.RowAnimation = UIAccessibility.isReduceMotionEnabled ? .none : .top
+        table.performBatchUpdates {
+            rows = nextRows
+            if delta > 0 {
+                table.insertRows(at: changed, with: animation)
+            } else {
+                table.deleteRows(at: changed, with: animation)
+            }
+            if refreshNext {
+                table.reloadRows(at: [IndexPath(row: oldNext, section: indexPath.section)], with: .none)
+            }
+        }
     }
 
-    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let row = rows[indexPath.row]
-        let cell = tableView.dequeueReusableCell(withIdentifier: "Row", for: indexPath)
+    private func configureStandardDisclosure(
+        on cell: UITableViewCell, content: inout UIListContentConfiguration, expanded: Bool,
+    ) {
+        content.image = UIImage(systemName: expanded ? "chevron.down" : "chevron.forward")
+        cell.accessibilityValue = expanded ? String(localized: "Expanded") : String(localized: "Collapsed")
+    }
+
+    private func standardCell(for row: Row, at indexPath: IndexPath) -> UITableViewCell {
+        let cell = table.dequeueReusableCell(withIdentifier: "StandardRow", for: indexPath)
         var content = UIListContentConfiguration.subtitleCell()
         content.text = row.label
         content.textProperties.font = .preferredFont(forTextStyle: .body)
         content.textProperties.numberOfLines = 0
-        content.secondaryText = row.value.isContainer
-            ? row.value.typeName + " · " + row.value.summary
-            : row.value.summary
-        content.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
-        content.secondaryTextProperties.numberOfLines = 0
+        content.textProperties.lineBreakMode = .byCharWrapping
+        let summary = String(row.value.summary.prefix(512))
+        let secondary = row.value.typeName + " · " + summary
+        content.secondaryText = row.context.map { $0 + "\n" + secondary } ?? secondary
+        content.secondaryTextProperties.numberOfLines = row.context == nil ? 2 : 3
         content.secondaryTextProperties.color = .secondaryLabel
-        cell.contentConfiguration = content
-        cell.accessoryType = row.value.isContainer ? .disclosureIndicator : .none
-        cell.accessoryView = nil
-        if case let .boolean(flag) = row.value, document.isEditing {
-            let toggle = UISwitch()
-            toggle.isOn = flag
-            toggle.isEnabled = !document.isSaving
-            toggle.accessibilityLabel = row.label
-            toggle.addAction(UIAction { [weak self, weak toggle] _ in
-                guard let toggle else { return }
-                self?.apply { $0.replacing(row.path, with: .boolean(toggle.isOn)) }
-            }, for: .valueChanged)
-            cell.accessoryView = toggle
+        content.secondaryTextProperties.font = .preferredFont(forTextStyle: .subheadline)
+        content.directionalLayoutMargins.leading += CGFloat(min(row.depth, PropertyListOutline.indentLimit)) * FilaUI.Spacing.medium
+        cell.accessibilityValue = nil
+        if row.value.isContainer {
+            configureStandardDisclosure(on: cell, content: &content, expanded: outline.expanded.contains(row.path))
+            content.imageProperties.tintColor = .secondaryLabel
+            content.imageProperties.preferredSymbolConfiguration = UIImage.SymbolConfiguration(textStyle: .footnote)
+            content.imageProperties.reservedLayoutSize = CGSize(width: FilaUI.Spacing.medium, height: FilaUI.Spacing.medium)
+            content.imageToTextPadding = FilaUI.Spacing.compact
+            content.directionalLayoutMargins.leading -= FilaUI.Spacing.medium + FilaUI.Spacing.compact
         }
+        cell.contentConfiguration = content
+        return cell
+    }
+}
+
+extension PropertyListEditorViewController: UITableViewDataSource, UITableViewDelegate {
+    func tableView(_: UITableView, numberOfRowsInSection _: Int) -> Int { rows.count }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let row = rows[indexPath.row]
+        let cell: UITableViewCell
+        if usesFlatOutline {
+            let outlineCell = tableView.dequeueReusableCell(withIdentifier: "Row", for: indexPath) as! PropertyListOutlineCell
+            let onEdit: (() -> Void)? = canEdit ? { [weak self, path = row.path] in
+                guard let self else { return }
+                self.showItem(at: path, from: self.parent ?? self)
+            } : nil
+            outlineCell.configure(for: row, expanded: outline.expanded.contains(row.path), onEdit: onEdit)
+            cell = outlineCell
+        } else {
+            cell = standardCell(for: row, at: indexPath)
+        }
+        cell.selectionStyle = row.value.isContainer || !canEdit ? .default : .none
         return cell
     }
 
     func tableView(_: UITableView, titleForHeaderInSection _: Int) -> String? {
-        document.root?.value(at: path)?.typeName
+        guard !usesFlatOutline, let root, root.isContainer else { return nil }
+        return root.typeName + " · " + root.summary
     }
 
     func tableView(_: UITableView, titleForFooterInSection _: Int) -> String? {
-        if document.root != nil, !document.isWritableFormat {
-            return String(localized: "This property list is in the old OpenStep format, which can be read but not written. It is shown read-only.")
-        }
-        guard document.root?.supportsEditing == false else { return nil }
+        guard root?.supportsEditing == false else { return nil }
         return String(localized: "This property list contains values that can be viewed but not edited.")
-    }
-
-    func tableView(_: UITableView, viewForFooterInSection _: Int) -> UIView? {
-        guard document.isEditing, let value = document.root?.value(at: path), value.isContainer else { return nil }
-        let button = UIButton(type: .system)
-        button.setTitle(String(localized: "Add Entry"), for: .normal)
-        button.titleLabel?.font = .preferredFont(forTextStyle: .body)
-        button.showsMenuAsPrimaryAction = true
-        button.menu = addEntryMenu(for: Row(path: path, label: title ?? "", value: value))
-        return button
-    }
-
-    func tableView(_: UITableView, heightForFooterInSection _: Int) -> CGFloat {
-        document.isEditing && document.root?.value(at: path)?.isContainer == true ? 52 : UITableView.automaticDimension
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        guard rows.indices.contains(indexPath.row) else { return }
         let row = rows[indexPath.row]
         if row.value.isContainer {
-            pushDetail(PropertyListEditorViewController(document: document, row: row))
-        } else if document.isEditing {
-            edit(row)
-        } else {
-            pushDetail(KeyValueListViewController(title: row.label, rows: [(row.value.typeName, row.value.summary)]))
+            toggleBranch(at: indexPath)
+        } else if !canEdit {
+            let detail = KeyValueListViewController(title: row.label, rows: [(row.value.typeName, row.value.summary)])
+            presentAsSheet(UINavigationController(rootViewController: detail))
         }
     }
 
     func tableView(
-        _: UITableView,
-        contextMenuConfigurationForRowAt indexPath: IndexPath,
-        point _: CGPoint,
+        _: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point _: CGPoint,
     ) -> UIContextMenuConfiguration? {
         let row = rows[indexPath.row]
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            guard let self else { return nil }
-            var actions: [UIMenuElement] = [
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            UIMenu(children: [
                 UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in
                     UIPasteboard.general.string = row.value.summary
                 },
-            ]
-            if document.isEditing, !document.isSaving {
-                if row.value.isContainer {
-                    actions.append(addEntryMenu(for: row))
-                }
-                if case .key = row.path.last {
-                    actions.append(
-                        UIAction(title: String(localized: "Rename Key"), image: UIImage(systemName: "pencil")) { _ in
-                            self.rename(row)
-                        },
-                    )
-                }
-                if !row.path.isEmpty {
-                    actions.append(UIAction(
-                        title: String(localized: "Delete"),
-                        image: UIImage(systemName: "trash"),
-                        attributes: .destructive,
-                    ) { _ in
-                        self.apply { $0.replacing(row.path, with: nil) }
-                    })
-                }
-            }
-            let destructive = actions.filter { ($0 as? UIAction)?.attributes.contains(.destructive) == true }
-            let editing = actions.filter { ($0 as? UIAction)?.attributes.contains(.destructive) != true }
-            return UIMenu(children: FilaMenu.groups(editing, destructive))
+            ])
         }
     }
 }

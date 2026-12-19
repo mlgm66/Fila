@@ -23,8 +23,8 @@ DAEMON_BINARY       := $(DERIVED_DATA)/Build/Products/$(CONFIGURATION)-iphoneos/
 HELPER_BINARY       := $(DERIVED_DATA)/Build/Products/$(CONFIGURATION)-iphoneos/fila-archive
 SIMULATOR_APP       := $(DERIVED_DATA)/Build/Products/Debug-iphonesimulator/Fila.app
 SIMULATOR           ?= booted
-APP_BUNDLE_ID       := wiki.qaq.fila
-PACKAGE_ID          ?= wiki.qaq.fila
+APP_BUNDLE_ID       := com.mlgm.fila
+PACKAGE_ID          := $(APP_BUNDLE_ID)
 PROJECT_OBJECT_VERSION := 77
 
 # FLAVOR selects the jailbreak layout the .deb is built for:
@@ -87,6 +87,7 @@ LOCALIZATION_CHECK  := $(ROOT_DIR)/Scripts/check-localization.sh
 STALE_STRINGS       := $(ROOT_DIR)/Scripts/remove-stale-strings.py
 EXTRACTED_STRINGS   := $(ROOT_DIR)/Scripts/check-extracted-strings.py
 ACCESSIBILITY_CHECK := $(ROOT_DIR)/Scripts/check-accessibility.py
+ARCH_CHECK          := $(ROOT_DIR)/Scripts/check-architecture.py
 FLOOR_AUDIT         := $(ROOT_DIR)/Scripts/audit-ios-floor.sh
 WEBUI_BUILDER       := $(ROOT_DIR)/Scripts/build-webui.sh
 
@@ -164,7 +165,7 @@ help:
 	@echo "  vphone      Incremental Debug build and serve one .deb for Safari and your preferred package manager (no SSH)"
 	@echo "              Install and check features in the VM; Ctrl-C stops the server"
 	@echo "              Defaults: rootless, HTTP 192.168.64.1:8765; VPHONE_HTTP_HOST and VPHONE_HTTP_PORT override"
-	@echo "  set-version Write VERSION=x.y.z [BUILD=n] into Configuration/Version.xcconfig"
+	@echo "  set-version Write VERSION=x.y or x.y.z [BUILD=n] into Configuration/Version.xcconfig"
 	@echo "  clean       Remove derived data and generated packages"
 
 print-version:
@@ -222,13 +223,13 @@ check:
 	@test -f "$(CONTROL_TEMPLATE)" || { echo "error: Debian control template is missing" >&2; exit 66; }
 	@command -v zip >/dev/null || { echo "error: zip is required" >&2; exit 69; }
 	@test -f "$(PACKAGE_DIR)/Package.swift" || { echo "error: Packages/FilaKit/Package.swift is missing" >&2; exit 66; }
-	@for script in "$(DEB_PACKAGER)" "$(DEB_VERIFIER)" "$(IPA_PACKAGER)" "$(IPA_VERIFIER)" "$(VERSION_APPLIER)" "$(XCODEBUILD_WRAPPER)" "$(DEVICE_INSTALLER)" "$(UI_LIBRARY_CHECK)" "$(LOCALIZATION_CHECK)" "$(STALE_STRINGS)" "$(ACCESSIBILITY_CHECK)" "$(WEBUI_BUILDER)" "$(FLOOR_AUDIT)"; do \
+	@for script in "$(DEB_PACKAGER)" "$(DEB_VERIFIER)" "$(IPA_PACKAGER)" "$(IPA_VERIFIER)" "$(VERSION_APPLIER)" "$(XCODEBUILD_WRAPPER)" "$(DEVICE_INSTALLER)" "$(UI_LIBRARY_CHECK)" "$(LOCALIZATION_CHECK)" "$(STALE_STRINGS)" "$(ACCESSIBILITY_CHECK)" "$(ARCH_CHECK)" "$(WEBUI_BUILDER)" "$(FLOOR_AUDIT)"; do \
 		test -x "$$script" || { echo "error: $$script is not executable" >&2; exit 66; }; \
 	done
 	@for xcconfig in Version Base Development Release; do \
 		test -f "$(CONFIG_DIR)/$$xcconfig.xcconfig" || { echo "error: Configuration/$$xcconfig.xcconfig is missing" >&2; exit 66; }; \
 	done
-	@[[ "$(APP_VERSION)" =~ ^[0-9]+\.[0-9]+\.[0-9]+$$ ]] || { echo "error: MARKETING_VERSION must look like 1.2.3, got '$(APP_VERSION)'" >&2; exit 65; }
+	@[[ "$(APP_VERSION)" =~ ^[0-9]+(\.[0-9]+){1,2}$$ ]] || { echo "error: MARKETING_VERSION must look like 1.2 or 1.2.3, got '$(APP_VERSION)'" >&2; exit 65; }
 	@[[ "$(BUILD_NUMBER)" =~ ^[0-9]+$$ ]] || { echo "error: CURRENT_PROJECT_VERSION must be an integer, got '$(BUILD_NUMBER)'" >&2; exit 65; }
 	@[[ "$(MINIMUM_IOS_VERSION)" =~ ^[0-9]+\.[0-9]+$$ ]] || { echo "error: IPHONEOS_DEPLOYMENT_TARGET must look like 15.0, got '$(MINIMUM_IOS_VERSION)'" >&2; exit 65; }
 	@grep -qE '(MARKETING_VERSION|CURRENT_PROJECT_VERSION) =' "$(PROJECT)/project.pbxproj" \
@@ -260,6 +261,7 @@ check:
 	@if [ -n "$${CI:-}" ]; then "$(STALE_STRINGS)" --check; else "$(STALE_STRINGS)"; fi
 	@"$(LOCALIZATION_CHECK)"
 	@"$(ACCESSIBILITY_CHECK)" $(SWIFT_SOURCE_ROOTS)
+	@"$(ARCH_CHECK)"
 	@Scripts/check-process-launch.sh
 
 # The FilaKit tests, on the Mac, against a real filesystem. This is where a

@@ -11,7 +11,12 @@ import UIKit
 /// by itself. Only the page on screen and its two neighbours are kept, so a
 /// folder of photos costs three rasters, not all of them.
 final class ImageViewerViewController: TabContentViewController {
-    private let gallery: ImageGallery?
+    private let overview: ImageOverview?
+    private var pageCount: Int { overview?.count ?? 1 }
+    private let makePage: ((Int) -> ImagePageViewController)?
+    private let positionLabel = UILabel()
+    private var isPaging = false
+    private var opensOverviewAfterPaging = false
     /// Built only for a gallery. A lone image is hosted directly: a pager with
     /// nothing to page to still owns a horizontal scroll view, and that would
     /// take the full-width swipe back out of the navigation controller.
@@ -30,9 +35,56 @@ final class ImageViewerViewController: TabContentViewController {
         parent as? ViewerContainerViewController
     }
 
-    init(details: FileDetails, file: DescriptorFile, gallery: ImageGallery?) {
-        self.gallery = gallery
-        current = ImagePageViewController(index: gallery?.index ?? 0, details: details, file: file)
+    func catalogTitleMenu(actions: FileActions, path: String) -> [UIMenuElement] {
+        let page = current
+        return actions.imageTitleMenuElements(name: page.name, image: page.catalogImage, index: page.index, catalogPath: path) { [weak self] in
+            self?.showMetadata(title: String(localized: "Properties"), rows: page.metadata)
+        }
+    }
+
+    private lazy var infoAction = UIAction(
+        title: String(localized: "Image Info"),
+        image: UIImage(systemName: "info.circle"),
+    ) { [weak self] _ in
+        guard let self else { return }
+        showMetadata(title: String(localized: "Image Info"), rows: current.metadata)
+    }
+
+    private lazy var overviewButton: UIBarButtonItem = {
+        let item = UIBarButtonItem(
+            image: UIImage(systemName: "square.grid.2x2"),
+            primaryAction: UIAction { [weak self] _ in self?.showOverview() },
+        )
+        item.accessibilityLabel = String(localized: "Image Overview")
+        return item
+    }()
+
+    convenience init(details: FileDetails, file: DescriptorFile, gallery: ImageGallery?) {
+        let current = ImagePageViewController(index: gallery?.index ?? 0, details: details, file: file)
+        let overview = gallery.map { gallery in
+            ImageOverview(
+                title: (gallery.directory as NSString).lastPathComponent,
+                count: gallery.entries.count,
+                showsDimensions: false,
+            ) { index in
+                let node = gallery.entries[index]
+                return ImageOverview.Item(
+                    name: FilePresentation.visibleName(node.name), size: nil, fileIcon: FilePresentation.icon(for: node),
+                )
+            } thumbnail: { index in
+                await gallery.thumbnail(at: index)
+            }
+        }
+        let makePage = gallery.map { gallery in
+            { (index: Int) in ImagePageViewController(index: index, path: gallery.path(at: index)) }
+        }
+        self.init(current: current, overview: overview, makePage: makePage)
+    }
+
+    init(current: ImagePageViewController, overview: ImageOverview?, makePage: ((Int) -> ImagePageViewController)?) {
+        self.current = current
+        self.overview = overview
+        self.makePage = makePage
         made[current.index] = current
         super.init(nibName: nil, bundle: nil)
         title = current.name
@@ -43,12 +95,16 @@ final class ImageViewerViewController: TabContentViewController {
         fatalError("init(coder:) is not used")
     }
 
+    func prepare() async {
+        await current.prepare()
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
 
         let host: UIViewController
-        if gallery != nil {
+        if pageCount > 1 {
             pages.dataSource = self
             pages.delegate = self
             host = pages
@@ -62,26 +118,26 @@ final class ImageViewerViewController: TabContentViewController {
             make.top.bottom.equalTo(view.safeAreaLayoutGuide)
         }
         host.didMove(toParent: self)
-        // Decoded now, while the container is still preparing the push, so
-        // the transition slides in the image rather than an empty page.
         current.loadViewIfNeeded()
-        if gallery != nil {
+        if pageCount > 1 {
             pages.setViewControllers([current], direction: .forward, animated: false)
+            trailingNavigationItems = [overviewButton]
+            installPositionLabel()
+            updatePosition()
         }
 
-        container?.childMenuElements = [UIAction(
-            title: String(localized: "Image Info"),
-            image: UIImage(systemName: "info.circle"),
-        ) { [weak self] _ in self?.showMetadata() }]
-        container?.refreshBarItems()
+        if let container {
+            container.childMenuElements = [infoAction]
+            container.refreshBarItems()
+        }
     }
 
     private func page(at index: Int) -> ImagePageViewController? {
-        guard let gallery, gallery.names.indices.contains(index) else { return nil }
+        guard let makePage, (0 ..< pageCount).contains(index) else { return nil }
         if let page = made[index] {
             return page
         }
-        let page = ImagePageViewController(index: index, path: gallery.path(at: index))
+        let page = makePage(index)
         page.onSettled = { [weak self] page in
             guard let self, page === current else { return }
             follow(page)
@@ -90,26 +146,92 @@ final class ImageViewerViewController: TabContentViewController {
         return page
     }
 
-    /// Hands the screen to the page now showing: its name in the title, its
-    /// file behind the breadcrumb and the menu. Pages further than one swipe
-    /// away are let go; one still loading stops with it.
+    /// 标题和文件菜单跟随当前图片。只保留当前页与相邻页。
     private func follow(_ page: ImagePageViewController) {
         current = page
         made = made.filter { abs($0.key - page.index) <= 1 }
-        title = page.name
-        container?.follow(page.details, galleryIndex: page.index)
+        updatePosition()
+        if page.isFile {
+            title = page.name
+            container?.follow(page.details, galleryIndex: page.index, contentFormat: page.contentFormat)
+        } else if title != page.name {
+            title = page.name
+            container?.refreshBarItems()
+        }
     }
 
-    @objc private func showMetadata() {
-        let controller = KeyValueListViewController(
-            title: String(localized: "Image Info"),
-            rows: current.metadata,
+    private func showOverview() {
+        guard let overview, overview.count > 1 else { return }
+        let presenter = (container as UIViewController?) ?? self
+        guard presenter.viewIfLoaded?.window != nil,
+              (presenter.navigationController?.topViewController ?? presenter) === presenter,
+              presenter.presentedViewController == nil else { return }
+        if isPaging {
+            opensOverviewAfterPaging = true
+            return
+        }
+        let controller = ImageOverviewViewController(source: overview, current: current.index) { [weak self] index, thumbnail in
+            self?.selectPage(at: index, thumbnail: thumbnail)
+        }
+        presenter.presentAsSheet(controller)
+    }
+
+    private func selectPage(at index: Int, thumbnail: UIImage?) {
+        guard index != current.index, let target = page(at: index) else { return }
+        let direction: UIPageViewController.NavigationDirection = index > current.index ? .forward : .reverse
+        if let thumbnail { target.showThumbnailWhileLoading(thumbnail) }
+        current.resetZoom()
+        pages.setViewControllers([target], direction: direction, animated: false)
+        follow(target)
+    }
+
+    private func installPositionLabel() {
+        let pill = UIView()
+        pill.backgroundColor = .systemBackground
+        pill.layer.cornerRadius = 8
+        pill.isUserInteractionEnabled = false
+        positionLabel.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: .monospacedDigitSystemFont(ofSize: 12, weight: .regular),
         )
+        positionLabel.adjustsFontForContentSizeCategory = true
+        positionLabel.textColor = .secondaryLabel
+        positionLabel.lineBreakMode = .byTruncatingTail
+        pill.addSubview(positionLabel)
+        view.addSubview(pill)
+        pill.snp.makeConstraints { make in
+            make.centerX.equalTo(view.safeAreaLayoutGuide)
+            make.bottom.equalTo(view.safeAreaLayoutGuide).inset(9)
+            make.leading.greaterThanOrEqualTo(view.safeAreaLayoutGuide).inset(10)
+            make.trailing.lessThanOrEqualTo(view.safeAreaLayoutGuide).inset(10)
+        }
+        positionLabel.snp.makeConstraints { $0.edges.equalToSuperview().inset(UIEdgeInsets(top: 2, left: 8, bottom: 2, right: 8)) }
+    }
+
+    private func updatePosition() {
+        guard let overview, overview.count > 1 else { return }
+        let index = current.index + 1
+        let count = "\(index.formatted()) / \(overview.count.formatted())"
+        let spoken = String(localized: "\(index) of \(overview.count)")
+        if let dimensions = overview.item(current.index).dimensions {
+            positionLabel.text = "\(dimensions) · \(count)"
+            positionLabel.accessibilityLabel = "\(dimensions), \(spoken)"
+        } else {
+            positionLabel.text = count
+            positionLabel.accessibilityLabel = spoken
+        }
+    }
+
+    private func showMetadata(title: String, rows: [(String, String)]) {
+        let controller = KeyValueListViewController(title: title, rows: rows)
         presentAsSheet(UINavigationController(rootViewController: controller))
     }
 }
 
 extension ImageViewerViewController: UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    func pageViewController(_: UIPageViewController, willTransitionTo _: [UIViewController]) {
+        isPaging = true
+    }
+
     func pageViewController(
         _: UIPageViewController,
         viewControllerBefore viewController: UIViewController,
@@ -130,11 +252,16 @@ extension ImageViewerViewController: UIPageViewControllerDataSource, UIPageViewC
         previousViewControllers: [UIViewController],
         transitionCompleted completed: Bool,
     ) {
-        guard completed, let page = pages.viewControllers?.first as? ImagePageViewController,
-              page !== current else { return }
-        for previous in previousViewControllers {
-            (previous as? ImagePageViewController)?.resetZoom()
+        isPaging = false
+        if completed, let page = pages.viewControllers?.first as? ImagePageViewController, page !== current {
+            for previous in previousViewControllers {
+                (previous as? ImagePageViewController)?.resetZoom()
+            }
+            follow(page)
         }
-        follow(page)
+        if opensOverviewAfterPaging {
+            opensOverviewAfterPaging = false
+            showOverview()
+        }
     }
 }

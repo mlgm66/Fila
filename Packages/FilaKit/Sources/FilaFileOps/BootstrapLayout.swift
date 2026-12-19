@@ -15,7 +15,7 @@ import Darwin
 ///   vocabulary, because the programs that read it are vroot-linked under
 ///   roothide (unprefixed, the jbroot is their `/`) and prefix-compiled under
 ///   rootless (`/var/jb/...`) — `bootstrapPath` and `systemPath`.
-struct BootstrapLayout {
+package struct BootstrapLayout {
     enum Kind: Equatable {
         /// Rootful, or the Mac. Every mapping is the identity.
         case none
@@ -40,7 +40,7 @@ struct BootstrapLayout {
         self.kind = kind
     }
 
-    init(installRoot: String) {
+    package init(installRoot: String) {
         var isBootstrap: Bool {
             // A jbroot has the daemon in it, at the layout `InstallRoot` peeled
             // off to get here. Without this check *any* non-empty prefix is
@@ -52,7 +52,7 @@ struct BootstrapLayout {
         }
         if installRoot.isEmpty {
             kind = .none
-        } else if (try? FilaPath.resolve(Self.rootlessPrefix)) == installRoot {
+        } else if installRoot == Self.rootlessPrefix || (try? FilaPath.resolve(Self.rootlessPrefix)) == installRoot {
             // A rootless bootstrap may keep its files in a randomly named
             // directory with `/var/jb` symlinked at it, and `InstallRoot` is
             // canonical — so compare canonical against canonical and keep the
@@ -64,7 +64,7 @@ struct BootstrapLayout {
     }
 
     /// How the bootstrap's own programs spell one of *its* files.
-    func bootstrapPath(_ path: String) -> String {
+    package func bootstrapPath(_ path: String) -> String {
         switch kind {
         case .none, .roothide: path
         case let .rootless(prefix): prefix + path
@@ -80,10 +80,73 @@ struct BootstrapLayout {
     }
 
     /// A path in the bootstrap's vocabulary, as a syscall wants it.
-    func resolve(_ path: String) -> String {
+    package func resolve(_ path: String) -> String {
         switch kind {
         case .none, .rootless: path
         case let .roothide(jbroot): path.hasPrefix("/") ? jbroot + path : path
+        }
+    }
+
+    private static let navigationPrefix = "jbroot:"
+
+    package func storedNavigationPath(_ path: String) -> String {
+        guard let root = navigationRoot,
+              let location = Self.navigationLocation(path, beside: root),
+              location.root == Self.canonicalVarAlias(root)
+        else { return path }
+        return Self.navigationPrefix + location.suffix
+    }
+
+    package func restoredNavigationPath(_ path: String) -> String? {
+        if path.hasPrefix(Self.navigationPrefix) {
+            let suffix = String(path.dropFirst(Self.navigationPrefix.count))
+            guard let root = navigationRoot, Self.isNavigationSuffix(suffix) else { return nil }
+            return suffix == "/" ? root : resolve(suffix)
+        }
+        guard let root = navigationRoot,
+              let location = Self.navigationLocation(path, beside: root)
+        else { return path }
+        if location.root != Self.canonicalVarAlias(root) {
+            var info = stat()
+            guard lstat(location.root, &info) != 0, errno == ENOENT else { return path }
+        }
+        return location.suffix == "/" ? root : resolve(location.suffix)
+    }
+
+    private var navigationRoot: String? {
+        guard case let .roothide(root) = kind, Self.isRootHideName(FilaPath.name(of: root).utf8) else { return nil }
+        return root
+    }
+
+    private static func navigationLocation(_ path: String, beside root: String) -> (root: String, suffix: String)? {
+        let parent = FilaPath.directory(of: canonicalVarAlias(root)) + "/"
+        let bytes = canonicalVarAlias(path).utf8
+        guard bytes.starts(with: parent.utf8) else { return nil }
+        let remainder = bytes.dropFirst(parent.utf8.count)
+        let name = remainder.prefix { $0 != UInt8(ascii: "/") }
+        guard isRootHideName(name) else { return nil }
+        let tail = remainder.dropFirst(name.count)
+        let suffix = tail.isEmpty ? "/" : String(decoding: tail, as: UTF8.self)
+        guard isNavigationSuffix(suffix) else { return nil }
+        return (parent + String(decoding: name, as: UTF8.self), suffix)
+    }
+
+    private static func isRootHideName(_ bytes: some Collection<UInt8>) -> Bool {
+        let prefix = ".jbroot-".utf8
+        return bytes.starts(with: prefix) && bytes.count == prefix.count + 16
+            && bytes.dropFirst(prefix.count).allSatisfy { byte in
+                (48 ... 57).contains(byte) || (65 ... 70).contains(byte) || (97 ... 102).contains(byte)
+            }
+    }
+
+    private static func canonicalVarAlias(_ path: String) -> String {
+        path.utf8.starts(with: "/var/".utf8) ? "/private" + path : path
+    }
+
+    private static func isNavigationSuffix(_ path: String) -> Bool {
+        guard path.utf8.first == UInt8(ascii: "/"), !path.utf8.contains(0) else { return false }
+        return !path.utf8.split(separator: UInt8(ascii: "/")).contains { component in
+            component.elementsEqual(".".utf8) || component.elementsEqual("..".utf8)
         }
     }
 

@@ -13,6 +13,15 @@ struct PreviewLimitsTests {
     }
 
     @Test
+    func `HTML uses the text renderer's input limit`() throws {
+        let limit = TextPreview.maximumSourceBytes
+        try PreviewLimits.validate(byteCount: limit, format: .html)
+        #expect(throws: FormatFailure.tooLarge(byteCount: limit + 1, limit: limit)) {
+            try PreviewLimits.validate(byteCount: limit + 1, format: .html)
+        }
+    }
+
+    @Test
     func `Large archive browsing is bounded while media playback remains windowed`() throws {
         try PreviewLimits.validate(byteCount: PreviewLimits.streamingFileByteCount, format: .archive)
         #expect(throws: FormatFailure.self) { try PreviewLimits.validate(byteCount: .max, format: .archive) }

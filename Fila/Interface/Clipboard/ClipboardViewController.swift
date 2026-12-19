@@ -303,7 +303,7 @@ final class ClipboardViewController: TabContentViewController {
                     self?.reload()
                 }
             }
-        }
+        }.withFilledAlertButtons()
         present(alert, animated: true)
     }
 

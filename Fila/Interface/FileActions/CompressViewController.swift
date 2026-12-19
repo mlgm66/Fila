@@ -16,7 +16,7 @@ final class CompressViewController: UIViewController {
         var options: ArchiveOptions
     }
 
-    private enum Section: Int, CaseIterable { case name, options, destination }
+    private enum Section: CaseIterable { case name, options, destination }
     private enum Row: Hashable { case name, format, level, password, encryption, destination }
 
     private var name: String
@@ -29,7 +29,6 @@ final class CompressViewController: UIViewController {
     private var password = ""
     private let confirm: (Choice) -> Void
 
-    private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Section, Row>!
 
     init(
@@ -87,25 +86,13 @@ final class CompressViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
 
-        let configuration = UICollectionLayoutListConfiguration(appearance: .insetGrouped).with {
-            $0.headerMode = .supplementary
-            $0.footerMode = .supplementary
-        }
-        collectionView = UICollectionView(
-            frame: .zero,
-            collectionViewLayout: UICollectionViewCompositionalLayout.list(using: configuration),
-        )
+        let collectionView = makeInsetGroupedList()
         collectionView.keyboardDismissMode = .onDrag
-        collectionView.delegate = self
-        view.addSubview(collectionView)
-        collectionView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-        buildDataSource()
+        buildDataSource(for: collectionView)
         apply()
     }
 
-    private func buildDataSource() {
+    private func buildDataSource(for collectionView: UICollectionView) {
         let field = UICollectionView.CellRegistration<TextFieldCell, Row> { [weak self] cell, _, _ in
             guard let self else { return }
             cell.configure(
@@ -165,30 +152,15 @@ final class CompressViewController: UIViewController {
             }
             cell.contentConfiguration = content
         }
-        let header = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
-            elementKind: UICollectionView.elementKindSectionHeader,
-        ) { view, _, indexPath in
-            var content = UIListContentConfiguration.groupedHeader()
-            content.text = Section(rawValue: indexPath.section) == .options ? String(localized: "Options") : nil
-            view.contentConfiguration = content
-        }
-        let footer = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
-            elementKind: UICollectionView.elementKindSectionFooter,
-        ) { [weak self] view, _, indexPath in
-            var content = UIListContentConfiguration.groupedFooter()
-            content.text = self?.footerText(for: indexPath.section)
-            view.contentConfiguration = content
-        }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collection, indexPath, row in
             row == .name
                 ? collection.dequeueConfiguredReusableCell(using: field, for: indexPath, item: row)
                 : collection.dequeueConfiguredReusableCell(using: choice, for: indexPath, item: row)
         }
-        dataSource.supplementaryViewProvider = { collection, kind, indexPath in
-            kind == UICollectionView.elementKindSectionHeader
-                ? collection.dequeueConfiguredReusableSupplementary(using: header, for: indexPath)
-                : collection.dequeueConfiguredReusableSupplementary(using: footer, for: indexPath)
-        }
+        dataSource.installGroupedHeadersAndFooters(
+            header: { $0 == .options ? String(localized: "Options") : nil },
+            footer: { [weak self] section, content in content.text = self?.footerText(for: section) },
+        )
     }
 
     /// A pop-up button on the trailing edge. `changesSelectionAsPrimaryAction`
@@ -218,8 +190,8 @@ final class CompressViewController: UIViewController {
         return .customView(configuration: .init(customView: button, placement: .trailing()))
     }
 
-    private func footerText(for section: Int) -> String? {
-        switch Section(rawValue: section) {
+    private func footerText(for section: Section) -> String? {
+        switch section {
         case .options where format != .zip:
             String(localized: "Only ZIP archives can be protected with a password.")
         case .options where !password.isEmpty:
@@ -245,16 +217,12 @@ final class CompressViewController: UIViewController {
         }
         snapshot.appendItems(options, toSection: .options)
         snapshot.appendItems([.destination], toSection: .destination)
-        snapshot.reconfigureItems(snapshot.itemIdentifiers)
-        dataSource.apply(snapshot, animatingDifferences: dataSource.snapshot().numberOfItems > 0)
-        // The footer reads the live state; the snapshot does not carry it.
-        for view in collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionFooter) {
-            guard let cell = view as? UICollectionViewListCell,
-                  var content = cell.contentConfiguration as? UIListContentConfiguration,
-                  let section = collectionView.indexPath(forSupplementaryView: view)?.section else { continue }
-            content.text = footerText(for: section)
-            cell.contentConfiguration = content
+        let updating = dataSource.snapshot().numberOfItems > 0
+        if updating {
+            snapshot.reconfigureItems([.name, .destination])
+            snapshot.reloadSections([.options])
         }
+        dataSource.apply(snapshot, animatingDifferences: updating)
     }
 
     // MARK: - Password
@@ -292,9 +260,9 @@ final class CompressViewController: UIViewController {
                 }
                 password = confirmed
                 apply()
-            }.typingLiterally()
+            }.typingLiterally().withFilledAlertButtons()
             present(second, animated: true)
-        }.typingLiterally()
+        }.typingLiterally().withFilledAlertButtons()
         present(first, animated: true)
     }
 

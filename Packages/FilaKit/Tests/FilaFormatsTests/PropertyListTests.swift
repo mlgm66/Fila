@@ -45,6 +45,52 @@ struct PropertyListTests {
         #expect(try PropertyListDocument(data: xml).root == mixed)
     }
 
+    @Test(arguments: [false, true])
+    func `Saving an OpenStep strings table keeps its syntax and encoding`(utf16: Bool) throws {
+        let source = """
+        /* Localization note */
+        "Title" = "Old value";
+        """
+        let bom = utf16 ? Data([0xFF, 0xFE]) : Data()
+        let encoding: String.Encoding = utf16 ? .utf16LittleEndian : .utf8
+        var document = try PropertyListDocument(data: bom + #require(source.data(using: encoding)))
+        let key = "key\"\\"
+        let value = PropertyListValue.string("新值 👋\r\n\u{0301}\t\u{0}")
+        document.root[[.key("Title")]] = nil
+        document.root[[.key(key)]] = value
+
+        let saved = try document.serialized()
+        #expect(saved.starts(with: bom))
+        let text = try #require(String(data: saved.dropFirst(bom.count), encoding: encoding))
+        #expect(text.hasPrefix(#""key\"\\" = "#))
+        let reopened = try PropertyListDocument(data: saved)
+        #expect(reopened.format == .openStep)
+        #expect(reopened.root == .dictionary([key: value]))
+
+        document.root[[.key(key)]] = nil
+        #expect(try PropertyListDocument(data: document.serialized()).root == .dictionary([:]))
+    }
+
+    @Test
+    func `OpenStep dictionaries, arrays, and data remain their original types`() throws {
+        var document = try PropertyListDocument(data: Data("/* { */\n// A dictionary\n{values = (12, <deadbeef>);}".utf8))
+        document.root[[.key("values"), .index(2)]] = .dictionary(["空": .array([])])
+        let saved = try document.serialized()
+        #expect(saved.first == UInt8(ascii: "{"))
+        let reopened = try PropertyListDocument(data: saved)
+        #expect(reopened.format == .openStep)
+        #expect(reopened.root == document.root)
+        #expect(reopened.root[[.key("values"), .index(0)]] == .string("12"))
+        #expect(reopened.root[[.key("values"), .index(1)]] == .data(Data([0xDE, 0xAD, 0xBE, 0xEF])))
+    }
+
+    @Test
+    func `OpenStep rejects a type it cannot represent and can be explicitly converted`() throws {
+        let document = PropertyListDocument(root: .array([.boolean(true)]), format: .openStep)
+        #expect(throws: FormatFailure.self) { try document.serialized() }
+        #expect(try PropertyListDocument(data: document.serialized(as: .xml)).root == document.root)
+    }
+
     @Test
     func `A path addresses a row, and assigning nil removes it`() {
         var root = mixed

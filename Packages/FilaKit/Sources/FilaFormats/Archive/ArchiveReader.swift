@@ -171,7 +171,7 @@ public final class ArchiveReader: @unchecked Sendable {
         progress: ProgressHandler? = nil,
         into sink: (_ offset: Int64, _ bytes: UnsafeRawBufferPointer) throws -> Void,
     ) throws {
-        guard current != nil else { throw FormatFailure.damaged("its contents could not be read") }
+        guard current != nil else { throw FormatFailure.damaged(.unreadableContents) }
         let total = currentByteCount ?? 0
         var done: Int64 = 0
 

@@ -1,0 +1,5 @@
+"menu.item_title.replace" = "取代";
+"undo.action_name.move_lines_down" = "向下移動行";
+"undo.action_name.move_lines_up" = "向上移動行";
+"undo.action_name.replace_all" = "全部取代";
+"undo.action_name.typing" = "輸入";

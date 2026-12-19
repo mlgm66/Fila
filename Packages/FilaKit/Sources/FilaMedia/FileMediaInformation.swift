@@ -19,17 +19,26 @@ public struct FileMediaInformation: Sendable {
         let format = FileFormat.detect(head: Data(), name: name)
         var result = Self()
         if format == .image {
-            guard let provider = DescriptorImage.provider(descriptor: descriptor, byteCount: Int64(status.st_size)),
-                  let source = CGImageSourceCreateWithDataProvider(
-                      provider, [kCGImageSourceShouldCache: false] as CFDictionary,
-                  ),
-                  let values = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-            else { return result }
-            let width = (values[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue
-            let height = (values[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue
-            let orientation = (values[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-            result.width = (5 ... 8).contains(orientation) ? height : width
-            result.height = (5 ... 8).contains(orientation) ? width : height
+            let byteCount = Int64(status.st_size)
+            if let provider = DescriptorImage.provider(descriptor: descriptor, byteCount: byteCount),
+               let source = CGImageSourceCreateWithDataProvider(
+                   provider, [kCGImageSourceShouldCache: false] as CFDictionary,
+               ),
+               let values = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            {
+                let width = (values[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue
+                let height = (values[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue
+                let orientation = (values[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+                result.width = (5 ... 8).contains(orientation) ? height : width
+                result.height = (5 ... 8).contains(orientation) ? width : height
+            }
+            if (result.width == nil || result.height == nil), SVGImageRenderer.matches(name: name),
+               let data = try SVGImageRenderer.read(descriptor: descriptor, byteCount: byteCount),
+               let size = try SVGImageRenderer.dimensions(data)
+            {
+                result.width = size.width
+                result.height = size.height
+            }
         } else if format == .audio || format == .video {
             let copy = dup(descriptor)
             guard copy >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }

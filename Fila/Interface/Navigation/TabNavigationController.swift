@@ -2,32 +2,41 @@ import FilaBackendUI
 import FilaTerminal
 import UIKit
 
-/// Every destination owns complete chrome before UIKit snapshots either bar.
-/// A screen's own buttons are configured in its init; the shell supplies
-/// Back and Places from the future stack, and gives the screen the tab's
-/// bar — the one Search, breadcrumb and Tabs every page of this tab puts on
-/// the bottom bar, so a push finds them already standing — all before the
-/// push starts, without waiting for willShow or stealing the source's items.
 final class TabNavigationController: UINavigationController {
     weak var owner: RootSplitViewController?
 
-    private lazy var bar = TabContentBar { [weak self] in self?.owner?.presentTabSwitcher() }
-
-    /// The one thing the shell adds to a screen's bottom bar: the tab's
-    /// shared controls. Where they sit, and everything beside them, is the
-    /// screen's own `TabContentViewController` layout.
-    func prepareContent(_ controller: UIViewController) {
-        guard let content = controller as? TabContentViewController else {
-            assertionFailure("\(type(of: controller)) is in a tab but is not a TabContentViewController")
-            return
-        }
-        guard content.bar !== bar else { return }
-        content.bar = bar
+    private lazy var bottomItems = TabActionBar.items { [weak self] action in
+        self?.owner?.content.perform(action)
     }
 
-    override func setToolbarHidden(_: Bool, animated: Bool) {
-        let hasItems = topViewController?.toolbarItems?.isEmpty == false
-        super.setToolbarHidden(!hasItems, animated: animated)
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        if #available(iOS 16.0, *) {
+            navigationBar.addGestureRecognizer(FolderTitlePathPress(target: self, action: #selector(pressFolderTitle(_:))))
+        }
+    }
+
+    @objc private func pressFolderTitle(_ press: UILongPressGestureRecognizer) {
+        guard press.state == .began, let browser = topViewController as? FileBrowserViewController else { return }
+        browser.openPathFromTitle()
+    }
+
+    private func prepareToolbar(for controller: UIViewController, ancestors: [UIViewController]) {
+        let isInViewer = controller is ViewerContainerViewController
+            || ancestors.contains { $0 is ViewerContainerViewController }
+        let items = isInViewer ? [] : bottomItems
+        if let content = controller as? TabContentViewController {
+            content.standardToolbarItems = items
+        } else {
+            controller.toolbarItems = items
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if #available(iOS 16.0, *), let browser = topViewController as? FileBrowserViewController {
+            browser.fitFolderTitle(in: navigationBar)
+        }
     }
 
     // MARK: - Transitions that wait for their destination
@@ -89,7 +98,7 @@ final class TabNavigationController: UINavigationController {
         let waits = animated && !interactive && content?.isPrepared == false
         guard waits || pendingTransition != nil else {
             if interactive, let content, !content.isPrepared {
-                Task { await content.prepare(within: FilaUI.preparationBudget) }
+                Task { await content.prepare(within: content.preparationBudget) }
             }
             pendingPushes.removeAll { $0 === destination }
             perform(animated)
@@ -105,7 +114,7 @@ final class TabNavigationController: UINavigationController {
             // not be shown.
             guard !Task.isCancelled, self?.transitionGeneration == generation else { return }
             if waits, let content {
-                await content.prepare(within: FilaUI.preparationBudget)
+                await content.prepare(within: content.preparationBudget)
             }
             guard let self, generation == transitionGeneration else { return }
             pendingPushes.removeAll { $0 === destination }
@@ -141,7 +150,7 @@ final class TabNavigationController: UINavigationController {
             guard let self, viewControllers.count > 1,
                   let content = viewControllers[viewControllers.count - 2] as? PreparableContent,
                   !content.isPrepared else { return }
-            Task { await content.prepare(within: FilaUI.preparationBudget) }
+            Task { await content.prepare(within: content.preparationBudget) }
         }
         if let coordinator = transitionCoordinator {
             coordinator.animate(alongsideTransition: nil) { context in
@@ -155,8 +164,9 @@ final class TabNavigationController: UINavigationController {
     }
 
     override func pushViewController(_ viewController: UIViewController, animated: Bool) {
-        owner?.prepareNavigationItems(for: viewController, in: self, ancestors: viewControllers + pendingPushes)
-        prepareContent(viewController)
+        let ancestors = viewControllers + pendingPushes
+        owner?.prepareNavigationItems(for: viewController, in: self, ancestors: ancestors)
+        prepareToolbar(for: viewController, ancestors: ancestors)
         let expectedTop = pendingPushes.last ?? topViewController
         pendingPushes.append(viewController)
         transition(to: viewController, animated: animated, onto: expectedTop) { [weak self] animated in
@@ -176,8 +186,9 @@ final class TabNavigationController: UINavigationController {
         }
         dropPendingTransitions()
         for (index, controller) in viewControllers.enumerated() {
-            owner?.prepareNavigationItems(for: controller, in: self, ancestors: Array(viewControllers.prefix(index)))
-            prepareContent(controller)
+            let ancestors = Array(viewControllers.prefix(index))
+            owner?.prepareNavigationItems(for: controller, in: self, ancestors: ancestors)
+            prepareToolbar(for: controller, ancestors: ancestors)
         }
         super.setViewControllers(viewControllers, animated: animated)
     }
@@ -220,13 +231,33 @@ final class TabNavigationController: UINavigationController {
         super.popToViewController(destination, animated: animated)
     }
 
+    // MARK: - Closing screens
+
+    func confirmRemoving(
+        _ outgoing: [UIViewController],
+        prepareToPresent: @escaping () -> Void = {},
+        confirmed: @escaping () -> Void,
+    ) {
+        guard !refusesRemoving(outgoing) else { return }
+        let stack = viewControllers
+        let editors = outgoing.reversed().compactMap { ($0 as? ViewerContainerViewController)?.confirmReplacement }
+        func confirmNext(_ index: Int) {
+            guard viewControllers == stack else { return }
+            guard index < editors.count else {
+                confirmed()
+                return
+            }
+            editors[index](prepareToPresent) { confirmNext(index + 1) }
+        }
+        confirmNext(0)
+    }
+
     // MARK: - A running install keeps its terminal
 
     /// A package install among `outgoing`, said so instead of letting it go.
     /// Taking its terminal out of the stack closes the pty and hangs `dpkg`
     /// up between unpack and configure. Every pop and replacement in a tab
-    /// comes through here — Back from a screen pushed over the install, a
-    /// breadcrumb, a back menu, a jump — so no route needs its own check;
+    /// comes through here — including Back and jumps — so no route needs its own check;
     /// the install's own screen hides Back, and End Session there is the
     /// deliberate way out.
     func refusesRemoving(_ outgoing: [UIViewController]) -> Bool {

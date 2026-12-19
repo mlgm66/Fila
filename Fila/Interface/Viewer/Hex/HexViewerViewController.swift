@@ -1,149 +1,299 @@
 import AlertController
 import FilaBackendUI
+import FilaClient
 import FilaFormats
 import FilaProtocol
 import SnapKit
 import Then
 import UIKit
 
-/// The floor. Every file has one of these, which is why `FileFormat` has a
-/// `.binary` case rather than a nil.
-///
-/// Windowed: the table has one row per sixteen bytes and the rows fetch pages of
-/// the file as they scroll into view, so a large file uses the same bounded
-/// page cache as a small one. Reading it whole would be simpler and
-/// would also be the difference between a viewer and a jetsam.
-///
-/// Read-only, deliberately. Editing bytes in place means `pwrite` onto the
-/// original — the one thing the atomic-write rule forbids — and doing it
-/// atomically means rewriting a 4 GB file to change one byte. Neither is worth
-/// building before someone asks for it.
 final class HexViewerViewController: TabContentViewController {
-    private var bytesPerRow = 8
     private static let pageByteCount = 64 * 1024
     private static let cachedPageCount = 32
 
-    private let file: DescriptorFile
-    private let table = UITableView(frame: .zero, style: .plain)
+    private let path: String
+    private let link: any LocalFileAccess
+    private let canWrite: Bool
+    private var file: DescriptorFile
+    private var grid: HexGridLayout?
+    private var headerHeight: Constraint?
+    private var selectedOffset: Int64?
+    private var edits: [Int64: UInt8] = [:]
+    private var isSaving = false
     private var pages: [Int64: Data] = [:]
     private var pageOrder: [Int64] = []
 
-    init(details: FileDetails, file: DescriptorFile) {
+    private let header = HexGridView()
+    private let table = UITableView(frame: .zero, style: .plain)
+    private let position = UILabel().then {
+        $0.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .medium))
+        $0.textColor = .secondaryLabel
+        $0.adjustsFontForContentSizeCategory = true
+        $0.adjustsFontSizeToFitWidth = true
+        $0.minimumScaleFactor = 0.8
+    }
+
+    private lazy var previousButton = stepButton(-1, symbol: "chevron.left", title: String(localized: "Previous Byte"))
+    private lazy var nextButton = stepButton(1, symbol: "chevron.right", title: String(localized: "Next Byte"))
+    private lazy var editButton = cursorButton(String(localized: "Edit")) { [weak self] in
+        self?.editByte()
+    }
+    private lazy var offsetButton = cursorButton(String(localized: "Go To")) { [weak self] in
+        self?.goToOffset()
+    }.then {
+        $0.accessibilityLabel = String(localized: "Go to Offset")
+    }
+    private lazy var cancelItem = NavigationBackButton.makeItem(isCancel: true) { [weak self] in
+        self?.discardEdits()
+    }
+    private lazy var saveItem = UIBarButtonItem(
+        image: UIImage(systemName: "checkmark"), style: .plain, target: self, action: #selector(askToSave),
+    ).then {
+        $0.title = String(localized: "Save")
+        $0.accessibilityLabel = $0.title
+    }
+
+    init(details: FileDetails, file: DescriptorFile, link: any LocalFileAccess, canWrite: Bool) {
+        path = details.path
         self.file = file
+        self.link = link
+        self.canWrite = canWrite
+        selectedOffset = file.byteCount > 0 ? 0 : nil
         super.init(nibName: nil, bundle: nil)
-        title = URL(fileURLWithPath: details.path).lastPathComponent
+        title = (path as NSString).lastPathComponent
     }
 
     @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) is not used")
-    }
+    required init?(coder _: NSCoder) { fatalError("init(coder:) is not used") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-
+        view.backgroundColor = .secondarySystemBackground
         table.do {
+            $0.backgroundColor = .systemBackground
+            $0.contentInsetAdjustmentBehavior = .never
             $0.dataSource = self
             $0.separatorStyle = .none
-            $0.rowHeight = 52
+            $0.rowHeight = 30
             $0.estimatedRowHeight = 0
             $0.allowsSelection = false
             $0.register(HexRowCell.self, forCellReuseIdentifier: HexRowCell.identifier)
         }
-        view.addSubview(table)
-        table.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
 
-        let container = parent as? ViewerContainerViewController
-        container?.childMenuElements = [UIAction(
-            title: String(localized: "Go to Offset"),
-            image: UIImage(systemName: "number"),
-            attributes: file.byteCount > 0 ? [] : .disabled,
-        ) { [weak self] _ in self?.goToOffset() }]
-        container?.refreshBarItems()
+        editButton.isHidden = !canWrite
+        let spacer = UIView()
+        let cursor = UIStackView(arrangedSubviews: [position, spacer, previousButton, nextButton, editButton, offsetButton]).then {
+            $0.alignment = .center
+            $0.setCustomSpacing(FilaUI.Spacing.small, after: nextButton)
+            $0.setCustomSpacing(FilaUI.Spacing.compact, after: editButton)
+        }
+        let divider = UIView().then { $0.backgroundColor = .separator }
+        [header, table, divider, cursor].forEach(view.addSubview)
+        header.snp.makeConstraints { make in
+            make.top.leading.trailing.equalTo(view.safeAreaLayoutGuide)
+            headerHeight = make.height.equalTo(32).constraint
+        }
+        table.snp.makeConstraints { make in
+            make.top.equalTo(header.snp.bottom)
+            make.leading.trailing.equalTo(header)
+            make.bottom.equalTo(divider.snp.top)
+        }
+        divider.snp.makeConstraints { make in
+            make.leading.trailing.equalTo(table)
+            make.bottom.equalTo(cursor.snp.top).offset(-FilaUI.Spacing.compact)
+            make.height.equalTo(1 / max(1, traitCollection.displayScale))
+        }
+        cursor.snp.makeConstraints { make in
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide).inset(FilaUI.Spacing.medium)
+            make.bottom.equalTo(view.safeAreaLayoutGuide).inset(FilaUI.Spacing.compact)
+        }
+        spacer.snp.makeConstraints { make in
+            make.width.greaterThanOrEqualTo(0)
+        }
+        for button in [editButton, offsetButton] {
+            button.snp.makeConstraints { make in
+                make.size.greaterThanOrEqualTo(FilaUI.minimumTapTarget)
+            }
+            button.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        }
+        for button in [previousButton, nextButton] {
+            button.snp.makeConstraints { make in make.size.equalTo(FilaUI.minimumTapTarget) }
+        }
+        position.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        position.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+
         if file.byteCount == 0 {
             table.backgroundView = StatusView(content: .message(
-                symbol: "doc",
-                title: String(localized: "Empty File"),
-                detail: nil,
+                symbol: "doc", title: String(localized: "Empty File"), detail: nil,
             ))
         }
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        pages.removeAll()
-        pageOrder.removeAll()
-        table.reloadWithAnimation()
+        (parent as? ViewerContainerViewController)?.confirmReplacement = { [weak self] prepareToPresent, replace in
+            guard let self, !isSaving else { return }
+            guard !edits.isEmpty else { return replace() }
+            prepareToPresent()
+            confirmDiscarding(then: replace)
+        }
+        refreshControls()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let width = max(1, table.bounds.width - table.layoutMargins.left - table.layoutMargins.right)
-        let font = HexRowCell.font
-        let characterWidth = "0".size(withAttributes: [.font: font]).width
-        let newWidth = width >= characterWidth * 68 ? 16 : 8
-        let offsetDigits = max(8, String(max(0, file.byteCount - 1), radix: 16).count)
-        let lines = ceil(CGFloat(offsetDigits) * characterWidth / width)
-            + ceil(CGFloat(newWidth * 4 + 4) * characterWidth / width)
-        // A fixed height keeps row bookkeeping constant for multi-gigabyte
-        // files. Derive it from the current font instead of asking Auto Layout
-        // to estimate hundreds of millions of individual row heights.
-        let rowHeight = ceil(lines * font.lineHeight) + 16
-        guard newWidth != bytesPerRow || table.rowHeight != rowHeight else { return }
-        let offset = Int64(table.indexPathsForVisibleRows?.first?.row ?? 0) * Int64(bytesPerRow)
-        bytesPerRow = newWidth
-        table.rowHeight = rowHeight
+        let width = table.bounds.width
+        guard width > 0, grid?.width != width || grid?.font != HexGridLayout.byteFont(for: traitCollection) else { return }
+        let topOffset = Int64(table.indexPathsForVisibleRows?.first?.row ?? 0) * Int64(bytesPerRow)
+        let cursorWasVisible = selectedOffset.map { table.indexPathsForVisibleRows?.contains(indexPath(for: $0)) == true } ?? false
+        let digits = max(8, String(max(0, file.byteCount - 1), radix: 16).count)
+        let grid = HexGridLayout(width: width, offsetDigits: digits, traits: traitCollection)
+        self.grid = grid
+        header.grid = grid
+        headerHeight?.update(offset: grid.headerHeight)
+        table.rowHeight = grid.rowHeight
         table.reloadData()
-        if offset < file.byteCount {
-            table.scrollToRow(
-                at: IndexPath(row: Int(offset / Int64(bytesPerRow)), section: 0),
-                at: .top,
-                animated: false,
-            )
+        if topOffset < file.byteCount {
+            table.scrollToRow(at: indexPath(for: topOffset), at: .top, animated: false)
+            if cursorWasVisible, let selectedOffset { reveal(selectedOffset) }
         }
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory {
-            table.reloadData()
             view.setNeedsLayout()
         }
     }
 
-    /// The bytes for one row, read through the page the row falls in. A row is
-    /// never a read of its own: sixteen-byte `pread`s while a finger is on the
-    /// scroll bar is thousands of syscalls a second.
-    private func bytes(forRow row: Int) -> Data {
-        let offset = Int64(row) * Int64(bytesPerRow)
-        let pageIndex = offset / Int64(Self.pageByteCount)
-        let page = page(pageIndex)
-        let start = Int(offset - pageIndex * Int64(Self.pageByteCount))
-        guard start < page.count else { return Data() }
-        return page.subdata(in: start ..< min(start + bytesPerRow, page.count))
+    private var bytesPerRow: Int { grid?.bytesPerRow ?? 8 }
+
+    private func cursorButton(_ title: String, action: @escaping () -> Void) -> UIButton {
+        let configuration = UIButton.Configuration.plain().with {
+            $0.title = title
+            $0.buttonSize = .small
+            $0.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 6, bottom: 9, trailing: 6)
+        }
+        let button = UIButton(configuration: configuration, primaryAction: UIAction { _ in action() })
+        let background = UIView().then {
+            $0.isUserInteractionEnabled = false
+            $0.layer.cornerRadius = 8
+            $0.layer.cornerCurve = .continuous
+        }
+        button.insertSubview(background, at: 0)
+        background.snp.makeConstraints { make in
+            make.leading.trailing.equalToSuperview()
+            make.top.bottom.equalToSuperview().inset(7)
+        }
+        button.configurationUpdateHandler = { button in
+            let opacity: CGFloat = button.isHighlighted ? 0.24 : FilaUI.selectionTintAlpha
+            background.backgroundColor = button.tintColor.withAlphaComponent(button.isEnabled ? opacity : 0.06)
+        }
+        return button
+    }
+
+    private func stepButton(_ delta: Int64, symbol: String, title: String) -> UIButton {
+        var configuration = UIButton.Configuration.plain()
+        configuration.image = UIImage(systemName: symbol)
+        let button = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
+            guard let self, let selectedOffset else { return }
+            select(selectedOffset + delta)
+            reveal(selectedOffset + delta)
+        })
+        button.accessibilityLabel = title
+        return button
+    }
+
+    private func refreshCursor() {
+        if let selectedOffset, let original = originalByte(at: selectedOffset) {
+            let value = edits[selectedOffset].map { HexGridView.hex(original) + " → " + HexGridView.hex($0) }
+                ?? HexGridView.hex(original)
+            position.text = "0x" + HexGridView.address(selectedOffset) + " · " + value
+            editButton.isEnabled = !isSaving
+        } else {
+            position.text = FilePresentation.byteLabel(file.byteCount)
+            editButton.isEnabled = false
+        }
+        previousButton.isEnabled = !isSaving && (selectedOffset ?? 0) > 0
+        nextButton.isEnabled = !isSaving && (selectedOffset ?? file.byteCount) < file.byteCount - 1
+    }
+
+    private func refreshControls() {
+        refreshCursor()
+        offsetButton.isEnabled = !isSaving && file.byteCount > 0
+        cancelItem.isEnabled = !isSaving
+        saveItem.isEnabled = !isSaving
+        navigationItem.hidesBackButton = !edits.isEmpty
+        navigationItem.leftBarButtonItem = edits.isEmpty ? nil : cancelItem
+        trailingNavigationItems = edits.isEmpty ? [] : [saveItem]
+        (parent as? ViewerContainerViewController)?.refreshBarItems()
     }
 
     private func page(_ index: Int64) -> Data {
-        if let cached = pages[index] {
-            return cached
-        }
-        let data = (try? file.read(
-            at: index * Int64(Self.pageByteCount),
-            count: Self.pageByteCount,
-        )) ?? Data()
+        if let cached = pages[index] { return cached }
+        let size = Self.pageByteCount
+        guard let data = try? file.read(at: index * Int64(size), count: size) else { return Data() }
         pages[index] = data
         pageOrder.append(index)
-        if pageOrder.count > Self.cachedPageCount {
-            pages.removeValue(forKey: pageOrder.removeFirst())
-        }
+        if pageOrder.count > Self.cachedPageCount { pages.removeValue(forKey: pageOrder.removeFirst()) }
         return data
     }
 
-    @objc private func goToOffset() {
-        let alert = AlertInputViewController(
+    private func originalByte(at offset: Int64) -> UInt8? {
+        let size = Int64(Self.pageByteCount)
+        let data = page(offset / size)
+        let index = Int(offset % size)
+        return index < data.count ? data[index] : nil
+    }
+
+    private func indexPath(for offset: Int64) -> IndexPath {
+        IndexPath(row: Int(offset / Int64(bytesPerRow)), section: 0)
+    }
+
+    private func show(_ cell: HexRowCell, at indexPath: IndexPath) {
+        let offset = Int64(indexPath.row) * Int64(bytesPerRow)
+        let size = Int64(Self.pageByteCount)
+        let data = page(offset / size)
+        let start = Int(offset % size)
+        var bytes: [UInt8] = []
+        var edited: Set<Int> = []
+        if start < data.count {
+            bytes = Array(data[start ..< min(start + bytesPerRow, data.count)])
+            for column in bytes.indices {
+                if let value = edits[offset + Int64(column)] {
+                    bytes[column] = value
+                    edited.insert(column)
+                }
+            }
+        }
+        let selected = selectedOffset.flatMap { index -> Int? in
+            guard index >= offset, index - offset < Int64(bytes.count) else { return nil }
+            return Int(index - offset)
+        }
+        cell.gridView.grid = grid
+        cell.gridView.row = .init(offset: offset, bytes: bytes, selected: selected, edited: edited, isStriped: indexPath.row % 2 == 1)
+    }
+
+    private func redrawRow(at offset: Int64) {
+        let indexPath = indexPath(for: offset)
+        if let cell = table.cellForRow(at: indexPath) as? HexRowCell { show(cell, at: indexPath) }
+    }
+
+    private func select(_ offset: Int64) {
+        guard !isSaving, offset >= 0, offset < file.byteCount, offset != selectedOffset else { return }
+        let previous = selectedOffset
+        selectedOffset = offset
+        if let previous, indexPath(for: previous) != indexPath(for: offset) { redrawRow(at: previous) }
+        redrawRow(at: offset)
+        refreshCursor()
+    }
+
+    private func reveal(_ offset: Int64, centered: Bool = false) {
+        let indexPath = indexPath(for: offset)
+        let visible = CGRect(origin: table.contentOffset, size: table.bounds.size)
+        if centered || !visible.contains(table.rectForRow(at: indexPath)) {
+            table.scrollToRow(at: indexPath, at: .middle, animated: false)
+        }
+    }
+
+    private func goToOffset() {
+        let alert = FilaAlertViewController.input(
             title: String.LocalizationValue("Go to Offset"),
             message: String.LocalizationValue("Enter a decimal offset, or a hexadecimal offset with a 0x prefix."),
             placeholder: String.LocalizationValue("Offset"),
@@ -151,135 +301,150 @@ final class HexViewerViewController: TabContentViewController {
             doneButtonText: String.LocalizationValue("Go"),
         ) { [weak self] text in
             guard let self else { return }
-            // Silently doing nothing is how this read as broken: a typo and a
-            // number past the end of the file both looked like a dead button.
             guard let offset = HexWindow.parseOffset(text) else {
-                explain(String(localized: "That is not a valid offset. Enter a decimal offset, or a hexadecimal offset with a 0x prefix."))
+                presentOffsetError(String(localized: "That is not a valid offset. Enter a decimal offset, or a hexadecimal offset with a 0x prefix."))
                 return
             }
             guard offset < file.byteCount else {
-                explain(String(
+                presentOffsetError(String(
                     format: String(localized: "This offset is past the end of the file. Enter 0x%llx or less."),
                     max(0, file.byteCount - 1),
                 ))
                 return
             }
-            let row = Int(offset / Int64(bytesPerRow))
-            table.scrollToRow(at: IndexPath(row: row, section: 0), at: .top, animated: false)
+            select(offset)
+            reveal(offset, centered: true)
         }
         present(alert, animated: true)
     }
 
-    private func explain(_ message: String) {
-        let alert = AlertViewController(
-            title: String.LocalizationValue("Invalid Offset"),
-            message: .init(message),
-        ) { [weak self] context in
+    private func presentOffsetError(_ message: String) {
+        let alert = FilaAlertViewController(title: String.LocalizationValue("Invalid Offset"), message: .init(message)) { [weak self] context in
             context.allowSimpleDispose()
-            context.addAction(title: String.LocalizationValue("Close")) { context.dispose() }
-            context.addAction(title: String.LocalizationValue("Go to Offset"), attribute: .accent) {
+            context.addAction(title: String.LocalizationValue("Close"), role: .cancel) { context.dispose() }
+            context.addAction(title: String.LocalizationValue("Go to Offset"), role: .normal) {
                 context.dispose { self?.goToOffset() }
             }
         }
         present(alert, animated: true)
     }
+
+    private func editByte() {
+        guard canWrite else { return }
+        guard !isSaving, let offset = selectedOffset, let original = originalByte(at: offset) else { return }
+        let alert = FilaAlertViewController.input(
+            title: String.LocalizationValue("Edit Byte"),
+            message: .init(String(
+                format: String(localized: "Enter two hex digits (00–FF) for the byte at %@."),
+                "0x" + HexGridView.address(offset),
+            )),
+            placeholder: .init(HexGridView.hex(0)),
+            text: HexGridView.hex(edits[offset] ?? original),
+            doneButtonText: String.LocalizationValue("Apply"),
+        ) { [weak self] text in
+            guard let self else { return }
+            let hex = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard hex.utf8.count == 2, hex.allSatisfy(\.isHexDigit), let byte = UInt8(hex, radix: 16) else {
+                presentMessage(
+                    String(localized: "Invalid Byte"),
+                    message: String(localized: "Enter exactly two hexadecimal digits from 00 to FF."),
+                )
+                return
+            }
+            edits[offset] = byte == original ? nil : byte
+            redrawRow(at: offset)
+            refreshControls()
+        }
+        present(alert, animated: true)
+    }
+
+    private func discardEdits() {
+        confirmDiscarding()
+    }
+
+    private func confirmDiscarding(then leave: (() -> Void)? = nil) {
+        let alert = FilaAlertViewController.discardChanges { [weak self] in
+            guard let self else { return }
+            self.edits.removeAll()
+            self.table.reloadData()
+            self.refreshControls()
+            leave?()
+        }
+        presentDiscardPrompt(alert)
+    }
+
+    @objc private func askToSave() {
+        guard !isSaving, !edits.isEmpty else { return }
+        let alert = FilaAlertViewController(
+            title: String.LocalizationValue("Back Up and Save"),
+            message: String.LocalizationValue("The original will be kept beside the edited file as a backup."),
+        ) { [weak self] context in
+            context.addAction(title: String.LocalizationValue("Cancel"), role: .cancel) { context.dispose() }
+            context.addAction(title: String.LocalizationValue("Save"), role: .normal) { context.dispose { self?.save() } }
+        }
+        present(alert, animated: true)
+    }
+
+    private func save() {
+        isSaving = true
+        refreshControls()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let backupPath = try await ProgressCard.run(
+                    title: String(localized: "Back Up and Save"),
+                    message: String(localized: "Preparing the backup and writing your edits."),
+                    cancellable: false,
+                    from: self,
+                ) { _ in
+                    let result = try await HexFileSave.save(self.edits, source: self.file, at: self.path, link: self.link)
+                    self.file = result.file
+                    return result.backupPath
+                }
+                edits.removeAll()
+                pages.removeAll()
+                pageOrder.removeAll()
+                table.reloadData()
+                isSaving = false
+                refreshControls()
+                if backupPath.hasSuffix(".bak") {
+                    Toast.show(String(localized: "Saved with Backup"))
+                } else {
+                    presentMessage(String(localized: "Saved with Backup"), message: String(
+                        format: String(localized: "Backup saved as %@."), (backupPath as NSString).lastPathComponent,
+                    ))
+                }
+            } catch {
+                isSaving = false
+                refreshControls()
+                let preserved = error as? HexFileSave.PreservedFile
+                let cause = preserved?.cause ?? error
+                var message = (cause as? FilaFailure)?.systemError == ESTALE
+                    ? String(localized: "The file changed on disk. Reopen it before editing bytes again.")
+                    : FailureMessage.text(for: cause, whileWriting: true)
+                if let preserved {
+                    message += "\n\n" + String(
+                        format: String(localized: "Check the file and the recovery path %@ before saving again."), preserved.path,
+                    )
+                }
+                presentMessage(String(localized: "Unable to Save"), message: message)
+            }
+        }
+    }
 }
 
-/// **Deliberately not diffable, and this is the one screen in the app that is
-/// not.** Every other list here moved to `UITableViewDiffableDataSource`; this
-/// one cannot, because a snapshot must enumerate every identifier up front and
-/// this table's row count is the file's length.
-///
-/// A 4 GB disk image is 4,294,967,296 ÷ 16 =
-/// **268,435,456 rows**. Even at eight bytes an identifier that is over 2 GB of
-/// identifiers before the snapshot's own hash index, to draw the forty rows that
-/// fit on screen, on a device whose whole app footprint is a few hundred
-/// megabytes. `numberOfRowsInSection` answers the same question with one
-/// division and no allocation.
-///
-/// A windowed snapshot holding only the loaded pages was considered and is
-/// worse: the table would then be as long as the window rather than as long as
-/// the file, which breaks the scroll indicator's proportion — the only sense of
-/// scale a hex dump has — and breaks *Go to Offset*, which scrolls to a row that
-/// would not be in the snapshot yet. Losing large-file support to gain a
-/// uniform data source is a bad trade, so it was not made.
 extension HexViewerViewController: UITableViewDataSource {
     func tableView(_: UITableView, numberOfRowsInSection _: Int) -> Int {
-        Int(file.byteCount / Int64(bytesPerRow) + (file.byteCount % Int64(bytesPerRow) == 0 ? 0 : 1))
+        let width = Int64(bytesPerRow)
+        return Int(file.byteCount / width + (file.byteCount % width == 0 ? 0 : 1))
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: HexRowCell.identifier, for: indexPath)
-        (cell as? HexRowCell)?.show(
-            offset: Int64(indexPath.row) * Int64(bytesPerRow),
-            bytes: bytes(forRow: indexPath.row),
-            width: bytesPerRow,
-        )
+        if let cell = cell as? HexRowCell {
+            cell.gridView.selectByte = { [weak self] in self?.select($0) }
+            show(cell, at: indexPath)
+        }
         return cell
-    }
-}
-
-/// Offset above bytes keeps the data legible on a phone. Dynamic Type wraps
-/// the line instead of shrinking a sixteen-byte row into unreadable text.
-final class HexRowCell: UITableViewCell {
-    static let identifier = "HexRow"
-
-    private let line = UILabel()
-    static var font: UIFont {
-        UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 13, weight: .regular))
-    }
-
-    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
-        super.init(style: style, reuseIdentifier: reuseIdentifier)
-        line.do {
-            $0.font = Self.font
-            $0.adjustsFontForContentSizeCategory = true
-            $0.numberOfLines = 0
-            $0.lineBreakMode = .byCharWrapping
-        }
-        contentView.addSubview(line)
-        isAccessibilityElement = true
-        line.snp.makeConstraints { make in
-            make.leading.trailing.equalTo(contentView.layoutMarginsGuide)
-            make.top.equalToSuperview().offset(FilaUI.Spacing.small)
-            make.bottom.equalToSuperview().offset(-FilaUI.Spacing.small)
-        }
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) is not used")
-    }
-
-    func show(offset: Int64, bytes: Data, width: Int) {
-        var hex = ""
-        var ascii = ""
-        for index in 0 ..< width {
-            if index < bytes.count {
-                let byte = bytes[bytes.startIndex + index]
-                hex += String(format: "%02x ", byte)
-                ascii.append(byte >= 0x20 && byte < 0x7F ? Character(UnicodeScalar(byte)) : ".")
-            } else {
-                hex += "   "
-                ascii.append(" ")
-            }
-            if index == width / 2 - 1 {
-                hex += " "
-            }
-        }
-        line.font = Self.font
-        let text = NSMutableAttributedString(
-            string: String(format: "%08llx\n", offset),
-            attributes: [.foregroundColor: UIColor.secondaryLabel],
-        )
-        text.append(NSAttributedString(string: hex + " |" + ascii + "|", attributes: [.foregroundColor: UIColor.label]))
-        line.attributedText = text
-        // One element: the row is "offset, bytes, text". Read as drawn it is a
-        // line break, column padding and two pipes spoken out loud.
-        accessibilityLabel = [
-            String(format: "%08llx", offset),
-            hex.trimmingCharacters(in: .whitespaces),
-            ascii,
-        ].joined(separator: ", ")
     }
 }

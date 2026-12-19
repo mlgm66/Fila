@@ -58,9 +58,7 @@ enum DeviceIcons {
         }
     }
 
-    /// The empty type first: every file without an extension, or with one
-    /// the OS declares no type for, which on this filesystem is most of them.
-    private static let commonTypes = ["", "docx", "xlsx", "pptx", "pages", "numbers", "key", "epub"]
+    private static let commonTypes = ["pages", "numbers", "key"]
 
     private static func quickLookImage(for type: String, side: Int) async -> UIImage? {
         guard let probe = probePath(for: type),

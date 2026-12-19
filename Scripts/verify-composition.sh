@@ -32,6 +32,7 @@ markers=(
     FilaPrivilegedModule DaemonLink
     FilaApplicationsModule LSApplicationWorkspace MobileInstallation.framework IXAppInstallCoordinator
     FilaMusicLibraryModule NativeMusicLibrary MediaLibrary.sqlitedb
+    CUICatalog CGSVGDocumentGetCanvasSize CGContextDrawSVGDocument
 )
 
 # Every Mach-O the app would map: the executable, each embedded framework
@@ -81,6 +82,7 @@ case "$composition" in
         # its private code would register nothing and hide the loss.
         grep -aFq DaemonLink "$app/Frameworks/FilaPrivileged.framework/FilaPrivileged" || fail "FilaPrivileged carries no daemon link"
         grep -aFq LSApplicationWorkspace "$app/Frameworks/FilaApplications.framework/FilaApplications" || fail "FilaApplications carries no LaunchServices catalogue"
+        grep -aFq CUICatalog "$app/Fila" || fail "Fila carries no private asset catalogue bridge"
         grep -aFq NativeMusicLibrary "$app/Frameworks/FilaMusicLibrary.framework/FilaMusicLibrary" || fail "FilaMusicLibrary carries no MediaLibrary bridge"
         ;;
     sandboxed)

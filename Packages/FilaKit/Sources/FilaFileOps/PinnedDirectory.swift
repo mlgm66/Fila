@@ -50,6 +50,18 @@ func filaSplit(_ canonicalPath: String) -> (directory: String, name: String) {
     canonicalPath == "/" ? ("/", ".") : (FilaPath.directory(of: canonicalPath), FilaPath.name(of: canonicalPath))
 }
 
+func filaBackupName(_ name: String, index: Int) -> String {
+    let suffix = index == 1 ? ".bak" : ".\(index).bak"
+    var stem = String.UnicodeScalarView()
+    var length = suffix.utf8.count
+    for scalar in name.unicodeScalars {
+        length += UTF8.width(scalar)
+        if length > Int(NAME_MAX) { break }
+        stem.append(scalar)
+    }
+    return String(stem) + suffix
+}
+
 /// `renameatx_np(2)` between two canonical paths, each side relative to its
 /// pinned parent. Returns the errno, or zero, so callers can branch on EXDEV
 /// and EEXIST the way they did on `renamex_np`.

@@ -19,13 +19,23 @@ enum FailureMessage {
     /// different things depending on which way the bytes were going.
     static func text(for error: Error, whileWriting: Bool = false) -> String {
         switch error {
-        case let failure as FilaFailure: message(for: failure, whileWriting: whileWriting)
+        case let failure as FilaFailure: messageWithBackups(for: failure, whileWriting: whileWriting)
         case let failure as FormatFailure: message(for: failure)
         case let refusal as TransferRefusal: message(for: refusal)
         case let shortfall as TransferShortfall: message(for: shortfall)
         case let write as WriteFailure: message(for: write)
         default: error.localizedDescription
         }
+    }
+
+    static func backupLocations(_ paths: [String]) -> String {
+        paths.map { String(format: String(localized: "Backup saved as %@."), $0) }.joined(separator: "\n")
+    }
+
+    private static func messageWithBackups(for failure: FilaFailure, whileWriting: Bool) -> String {
+        let message = message(for: failure, whileWriting: whileWriting)
+        guard !failure.recoveryPaths.isEmpty else { return message }
+        return message + "\n\n" + backupLocations(failure.recoveryPaths)
     }
 
     // MARK: - Transfers between backends
@@ -97,6 +107,12 @@ enum FailureMessage {
             case .overlappingSources: return String(localized: "The selection includes the same item more than once, or both a folder and an item inside it. Change the selection and try again.")
             case .conflictingNames: return String(localized: "Two selected items have the same name and would use the same destination. Rename one or transfer them separately.")
             case .differentItemKinds: return String(localized: "A file and a folder have the same name at the destination. Rename one or choose another folder.")
+            case .destinationExists: break
+            case .partialTransfer:
+                return [
+                    failure.systemErrorDescription,
+                    String(localized: "Check the source and destination folders before trying again. Some items may already have been transferred."),
+                ].compactMap(\.self).joined(separator: "\n")
             }
         }
         switch failure.systemError {
@@ -148,9 +164,9 @@ enum FailureMessage {
         case .notRecognised:
             String(localized: "This file could not be opened. Open it as Hex to see its contents.")
         case let .damaged(detail):
-            String(format: String(localized: "This file is damaged: %@."), detail)
+            String(format: String(localized: "This file is damaged: %@."), detail.localized)
         case let .unsupported(detail):
-            String(format: String(localized: "Fila does not support this: %@."), detail)
+            String(format: String(localized: "Fila does not support this: %@."), detail.localized)
         case let .tooLarge(byteCount, limit):
             String(
                 format: String(localized: "This file is too large (%@). The viewer supports files up to %@."),

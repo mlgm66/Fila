@@ -39,7 +39,7 @@ public enum SharedInbox {
         let operations = FileOperations(bootstrapRoot: inbox.path)
         for index in 0 ..< 1000 {
             let suffix = name.pathExtension.isEmpty ? "" : "." + name.pathExtension
-            let candidate = index == 0 ? name as String : "\(name.deletingPathExtension) (\(index))\(suffix)"
+            let candidate = index == 0 ? name as String : "\(name.deletingPathExtension)(\(index))\(suffix)"
             let destination = inbox.appendingPathComponent(candidate)
             if lstat(destination.path, &status) == 0 {
                 continue

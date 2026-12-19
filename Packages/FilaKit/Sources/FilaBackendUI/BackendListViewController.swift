@@ -13,10 +13,15 @@
     @MainActor
     public protocol PreparableContent: AnyObject {
         func prepare(within budget: TimeInterval) async
+        var preparationBudget: TimeInterval { get }
         /// The screen has what a transition waits for — its first rows are up,
         /// its listing ended without any, or a wait for it has already run its
         /// budget — so a transition to it need not wait.
         var isPrepared: Bool { get }
+    }
+
+    public extension PreparableContent {
+        var preparationBudget: TimeInterval { FilaUI.preparationBudget }
     }
 
     /// The list every backend root is shown with: a collection view of `Item`
@@ -35,7 +40,7 @@
     /// catalogue switch and no preference read: those belong to the subclass
     /// and to the backend behind it.
     @MainActor
-    open class BackendListViewController<Item: Hashable & Sendable>: TabContentViewController, PreparableContent {
+    open class BackendListViewController<Item: Hashable & Sendable>: TabContentViewController, PreparableContent, UIScrollViewDelegate {
         public private(set) var collectionView: UICollectionView!
         public private(set) var dataSource: UICollectionViewDiffableDataSource<Int, Item>!
         public let refresher = UIRefreshControl()
@@ -66,23 +71,6 @@
         /// with its directory.
         open var traceName: String {
             String(describing: type(of: self))
-        }
-
-        // MARK: - The crumb of a catalogue root
-
-        /// A module catalogue's trail is one crumb — the screen itself — so the
-        /// crumb offers what a folder's does, minus the folder: a tap gives the
-        /// favourites to jump to and a long press gives the places. Without a
-        /// menu at all `PathBarView` hides its tap target, which is how this
-        /// crumb came to swallow both gestures.
-        ///
-        /// `FileBrowserViewController` answers both with its own folder menus.
-        open override var currentCrumbMenu: UIMenu? {
-            crumbs.count == 1 ? BackendScreens.shell?.favoritesMenu : nil
-        }
-
-        open override var currentCrumbLongPressMenu: UIMenu? {
-            crumbs.count == 1 ? BackendScreens.shell?.placesMenu : nil
         }
 
         public private(set) var loadTask: Task<Void, Never>?
@@ -129,6 +117,7 @@
             }
         }
 
+        private var pullRefreshPending = false
         private var reloadWasHeld = false
         private var hasAppeared = false
 
@@ -174,6 +163,10 @@
         /// it appears and when asked.
         open func changes() async throws -> AsyncThrowingStream<Void, Error>? {
             nil
+        }
+
+        open func keepsRows(after _: Error) -> Bool {
+            true
         }
 
         /// Filter and order for display. Called on every snapshot.
@@ -232,7 +225,7 @@
             collectionView = UICollectionView(frame: .zero, collectionViewLayout: makeLayout())
             collectionView.alwaysBounceVertical = true
             collectionView.refreshControl = refresher
-            refresher.addAction(UIAction { [weak self] _ in self?.refreshRequested() }, for: .valueChanged)
+            refresher.addAction(UIAction { [weak self] _ in self?.handlePullToRefresh() }, for: .valueChanged)
             view.addSubview(collectionView)
             collectionView.snp.makeConstraints { make in
                 make.top.bottom.equalToSuperview()
@@ -259,6 +252,33 @@
             changesTask?.cancel()
             changesTask = nil
             loadTask?.cancel()
+            pullRefreshPending = false
+            refresher.endRefreshing()
+        }
+
+        private func handlePullToRefresh() {
+            let pan = collectionView.panGestureRecognizer
+            guard pan.state == .began || pan.state == .changed || collectionView.isDecelerating else {
+                refreshRequested()
+                return
+            }
+            // 等下拉回弹结束再更新列表，避免 UIKit 提前重定位内容。
+            pullRefreshPending = true
+            loadTask?.cancel()
+        }
+
+        public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if scrollView === collectionView, !decelerate { finishPullToRefresh() }
+        }
+
+        public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            if scrollView === collectionView { finishPullToRefresh() }
+        }
+
+        private func finishPullToRefresh() {
+            guard pullRefreshPending else { return }
+            pullRefreshPending = false
+            refreshRequested()
         }
 
         /// One subscription for as long as the screen is up. The first hint
@@ -330,6 +350,10 @@
         /// off screen — waits its own budget for the same rows, and whichever
         /// wait ends first puts them up.
         public func prepare(within budget: TimeInterval) async {
+            await prepare(within: budget, coalescingInitialRows: true)
+        }
+
+        public func prepare(within budget: TimeInterval, coalescingInitialRows: Bool) async {
             loadViewIfNeeded()
             let startedAt = DispatchTime.now()
             if !preparationStarted {
@@ -337,12 +361,18 @@
                 if loadTask == nil {
                     // Half the budget: what lands by then goes up together, and
                     // the apply itself still fits inside the other half.
-                    firstApplyHeldUntil = startedAt + budget / 2
+                    if coalescingInitialRows, budget > 0 {
+                        firstApplyHeldUntil = startedAt + budget / 2
+                    }
                     startLoad()
                     preparedLoadPending = true
                 }
             }
             guard !hasSettled else { return }
+            guard budget > 0 else {
+                preparationEnded = true
+                return
+            }
             _ = await withTaskGroup(of: Bool.self) { group in
                 group.addTask { @MainActor [weak self] in
                     await self?.waitUntilSettled()
@@ -411,7 +441,8 @@
         /// Lists again. On screen only: a retained tab reloads when it appears,
         /// without competing with the one the user is viewing.
         public func reload() {
-            guard viewIfLoaded?.window != nil, navigationController?.topViewController === self else { return }
+            guard !pullRefreshPending, viewIfLoaded?.window != nil,
+                  navigationController?.topViewController === self else { return }
             guard !holdsReloads else {
                 reloadWasHeld = true
                 return
@@ -500,6 +531,11 @@
                     }
                 } catch {
                     guard !Task.isCancelled else { return }
+                    if !keepsRows(after: error) {
+                        items.removeAll()
+                        pendingRows.removeAll()
+                        isTruncated = false
+                    }
                     // With nothing on screen the refusal *is* the screen, and an
                     // alert dismissed over a blank list leaves the user with the
                     // blank list. With rows already listed it is a refresh that

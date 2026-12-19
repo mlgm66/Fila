@@ -6,7 +6,7 @@ import Foundation
 /// also the whole trust boundary: everything the app can ask for is one of the
 /// operations below, and `PeerAuthenticator` decides whether it may ask at all.
 public enum FilaProtocol {
-    public static let version: UInt64 = 1
+    public static let version: UInt64 = 4
     public static let serviceName = "wiki.qaq.fila.service"
     public static let clientEntitlement = "wiki.qaq.fila.client"
 
@@ -204,6 +204,8 @@ public enum FilaOperation: UInt64, Sendable, CaseIterable {
     /// verified entry at a time, in place of a recursive delete that would
     /// take whatever appeared meanwhile.
     case removeNode = 21
+
+    case replaceItemWithBackup = 22
 }
 
 public extension FilaOperation {
@@ -223,6 +225,7 @@ public extension FilaOperation {
         case .cancelJob: "cancelJob"
         case .goodbye: "goodbye"
         case .replaceItem: "replace"
+        case .replaceItemWithBackup: "replaceWithBackup"
         case .volumeInfo: "volume"
         case .readExtendedAttribute: "getxattr"
         case .jobEvent: "jobEvent"
@@ -304,6 +307,8 @@ public enum FilaFailureReason: String, Sendable, Codable, CaseIterable {
     case overlappingSources
     case conflictingNames
     case differentItemKinds
+    case destinationExists
+    case partialTransfer
 }
 
 /// Everything that can come back instead of an answer.
@@ -320,12 +325,17 @@ public struct FilaFailure: Error, Sendable, Hashable, Codable {
     /// The path the daemon was working on when it gave up, when it knows one.
     public var path: String?
     public var reason: FilaFailureReason?
+    public var recoveryPaths: [String]
 
-    public init(code: FilaReplyCode, systemError: Int32 = 0, path: String? = nil, reason: FilaFailureReason? = nil) {
+    public init(
+        code: FilaReplyCode, systemError: Int32 = 0, path: String? = nil,
+        reason: FilaFailureReason? = nil, recoveryPaths: [String] = [],
+    ) {
         self.code = code
         self.systemError = systemError
         self.path = path
         self.reason = reason
+        self.recoveryPaths = recoveryPaths
     }
 
     /// `strerror(3)` for `systemError`, or nil when there was none.
@@ -341,8 +351,10 @@ public enum FilaWireKey {
     public static let code = "code"
     public static let errno = "errno"
     public static let failureReason = "failureReason"
+    public static let recoveryPaths = "recoveryPaths"
     public static let path = "path"
     public static let destination = "dst"
+    public static let expectedVersion = "expectedVersion"
     public static let sources = "srcs"
     public static let cursor = "cursor"
     public static let entries = "entries"
@@ -352,6 +364,7 @@ public enum FilaWireKey {
     public static let jobKind = "job"
     public static let jobIdentifier = "jobid"
     public static let jobPhase = "phase"
+    public static let committing = "committing"
     public static let bytesDone = "done"
     public static let bytesTotal = "total"
     public static let itemsDone = "idone"
@@ -375,6 +388,8 @@ public enum FilaWireKey {
     public static let useTrash = "trash"
     public static let trashID = "trashID"
     public static let overwrite = "clobber"
+    public static let keepBoth = "keepBoth"
+    public static let folderConflict = "folderConflict"
     public static let recursive = "recursive"
     public static let exclusive = "excl"
     /// `removeNode`: true for `rmdir(2)`, false for `unlink(2)`.

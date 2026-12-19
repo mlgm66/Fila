@@ -32,11 +32,15 @@ public enum ImagePreview {
               let source = CGImageSourceCreateWithData(
                   data as CFData,
                   [kCGImageSourceShouldCache: false] as CFDictionary,
-              ),
-              case let (width, height)? = pixelSize(source)
+              )
         else { return nil }
+        return try decode(source, at: 0)
+    }
+
+    static func decode(_ source: CGImageSource, at index: Int) throws -> CGImage? {
+        guard let (width, height) = pixelSize(source, at: index) else { return nil }
         guard fits(width: width, height: height) else { throw TooLarge(width: width, height: height) }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        return CGImageSourceCreateThumbnailAtIndex(source, index, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
@@ -56,8 +60,8 @@ public enum ImagePreview {
     }
 
     /// The first frame's declared size, or nil when it declares none.
-    private static func pixelSize(_ source: CGImageSource) -> (width: Int64, height: Int64)? {
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+    private static func pixelSize(_ source: CGImageSource, at index: Int = 0) -> (width: Int64, height: Int64)? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.int64Value,
               let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.int64Value,
               width > 0, height > 0 else { return nil }

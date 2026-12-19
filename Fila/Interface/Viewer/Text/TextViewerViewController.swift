@@ -33,6 +33,7 @@ final class TextViewerViewController: TabContentViewController {
     private let details: FileDetails
     private let file: DescriptorFile
     private let link: any LocalFileAccess
+    private let canWrite: Bool
 
     let textView = RunestoneEditorView.new()
     let findBar = FindBar()
@@ -65,16 +66,9 @@ final class TextViewerViewController: TabContentViewController {
         }
     }
 
-    private lazy var cancelItem: UIBarButtonItem = {
-        let item = UIBarButtonItem(
-            image: UIImage(systemName: "xmark"),
-            style: .plain,
-            target: self,
-            action: #selector(stopEditing),
-        )
-        item.accessibilityLabel = String(localized: "Cancel")
-        return item
-    }()
+    private lazy var cancelItem = NavigationBackButton.makeItem(isCancel: true) { [weak self] in
+        self?.stopEditing()
+    }
 
     /// Edit and Save are bar buttons, not menu rows: the mode a page is in
     /// has to be visible without opening anything, and leaving it is one tap.
@@ -96,10 +90,11 @@ final class TextViewerViewController: TabContentViewController {
         return item
     }()
 
-    init(details: FileDetails, file: DescriptorFile, link: any LocalFileAccess) {
+    init(details: FileDetails, file: DescriptorFile, link: any LocalFileAccess, canWrite: Bool) {
         self.details = details
         self.file = file
         self.link = link
+        self.canWrite = canWrite
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -208,7 +203,7 @@ final class TextViewerViewController: TabContentViewController {
             encoding = decoded.encoding
             loadedIdentity = file.identity
             savedText = decoded.text
-            canEdit = !isTruncated && decoded.isEditable
+            canEdit = canWrite && !isTruncated && decoded.isEditable
             apply(text: decoded.text)
             usesCRLF = canEdit && Self.isUniformlyCRLF(decoded.text)
 
@@ -446,7 +441,16 @@ final class TextViewerViewController: TabContentViewController {
                 ),
             ],
         )
-        return [find, wrap, highlight]
+        let editorActions: [UIMenuElement] = [find, wrap, highlight]
+        guard !isEditingFile, !isTruncated, loadedIdentity != nil,
+              let format = TextPreview(editorFileName: details.node.name)
+        else { return editorActions }
+        let preview = UIAction(title: String(localized: "Preview"), image: UIImage(systemName: "eye")) { [weak self] _ in
+            guard let self else { return }
+            let page = TextPreviewViewController(title: details.node.name, source: .text(savedText), format: format)
+            navigationController?.pushViewController(page, animated: true)
+        }
+        return [preview] + editorActions
     }
 
     private func startEditing() {
@@ -457,7 +461,7 @@ final class TextViewerViewController: TabContentViewController {
         refreshBarItems()
     }
 
-    @objc private func stopEditing() {
+    private func stopEditing() {
         guard !isSaving else { return }
         guard hasUnsavedChanges else { return leaveEditing() }
         confirmDiscarding { [weak self] in
@@ -539,18 +543,7 @@ final class TextViewerViewController: TabContentViewController {
 
     private func confirmDiscarding(_ leave: @escaping () -> Void) {
         guard !isSaving else { return }
-        let alert = AlertViewController(
-            title: String.LocalizationValue("Unsaved Changes"),
-            message: String.LocalizationValue("Leaving now discards your changes. The file on disk is unchanged."),
-        ) { context in
-            context.addAction(title: String.LocalizationValue("Cancel")) {
-                context.dispose()
-            }
-            context.addAction(title: String.LocalizationValue("Discard"), attribute: .accent) {
-                context.dispose { leave() }
-            }
-        }
-        present(alert, animated: true)
+        presentDiscardPrompt(FilaAlertViewController.discardChanges(onDiscard: leave))
     }
 
     private func presentSaveFailure(_ error: Error) {

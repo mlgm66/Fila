@@ -56,6 +56,25 @@ with tempfile.TemporaryDirectory(prefix="fila-package-test-") as workspace:
     assert "source differs" in output
     print("PASS stale source receipt rejected")
 
+    local = work / "local-package-input"
+    script = local / "Scripts/build-package-inputs.py"
+    dependency = local / "Packages/SMBClient/Sources/LocalFile.swift"
+    product = local / "Products/Fila.app/fixture"
+    for path in (script, dependency, product):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(SCRIPTS / script.name, script)
+    dependency.write_text("let value = 1\n")
+    product.write_text("fixture")
+    subprocess.run(["git", "init", "-q", str(local)], check=True)
+    subprocess.run(["git", "-C", str(local), "add", "Scripts", "Packages"], check=True)
+    receipt_command = ["python3", script, "--products", "Fila.app"]
+    run(receipt_command + ["build", product.parent.parent, "/usr/bin/true"])
+    run(receipt_command + ["verify", product.parent.parent])
+    dependency.write_text("let value = 2\n")
+    output = run(receipt_command + ["verify", product.parent.parent], success=False)
+    assert "source differs" in output
+    print("PASS changed local SMB dependency invalidates receipt")
+
     good = work / "good.ipa"
     run(["bash", SCRIPTS / "package-ipa.sh", sandboxed / "Fila.app", "ipa", good, version])
     # The full build is not the sandboxed archive, and its directory says so.
@@ -70,6 +89,13 @@ with tempfile.TemporaryDirectory(prefix="fila-package-test-") as workspace:
     # concerned with the signed bytes and metadata of this known-good archive.
     verifier = ["python3", SCRIPTS / "verify-payload.py", app, "ipa", version]
     run(verifier)
+    translation = app / "Frameworks/Runestone.framework/zh-Hans.lproj/Localizable.strings"
+    contents = translation.read_bytes()
+    translation.unlink()
+    result = run(verifier, success=False)
+    assert "zh-Hans.lproj/Localizable.strings" in result, result
+    translation.write_bytes(contents)
+    print("PASS missing editor localization rejected")
     executable = app / "Fila"
     original = executable.read_bytes()
     changed = bytearray(original)
@@ -118,7 +144,7 @@ with tempfile.TemporaryDirectory(prefix="fila-package-test-") as workspace:
         else:
             command = ["bash", SCRIPTS / "package-deb.sh", products / "Fila.app", products / "filad", products / "fila-archive",
                        ROOT / "Packaging/DEBIAN/control", ROOT / "Packaging/Fila.entitlements", ROOT / "Packaging/Filad.entitlements",
-                       ROOT / "Packaging/wiki.qaq.filad.plist", output, "wiki.qaq.fila", version, "iphoneos-arm64", "rootless", "/var/jb"]
+                       ROOT / "Packaging/wiki.qaq.filad.plist", output, "com.mlgm.fila", version, "iphoneos-arm64", "rootless", "/var/jb"]
         result = run(command, success=False, env=environment)
         assert "Signed" in result, result  # reached compression, not a stale-input rejection
         assert hashlib.sha256(output.read_bytes()).digest() == previous

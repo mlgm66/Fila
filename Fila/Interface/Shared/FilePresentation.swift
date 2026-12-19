@@ -2,7 +2,6 @@ import FilaFormats
 import FilaProtocol
 import Foundation
 import UIKit
-import UniformTypeIdentifiers
 
 /// How a node reads in a list: its icon, its kind, its size and its date.
 ///
@@ -17,6 +16,7 @@ enum FilePresentation {
         /// A name under `Assets.xcassets/FileIcons`: a folder, a bundle, a
         /// file type the Mac has a picture of, a sidebar place, a badge.
         case artwork(String)
+        case labeled(String, String)
         /// A file type no artwork matches, by lowercased extension (empty
         /// for none), drawn by the device — see `DeviceIcons`.
         case device(String)
@@ -33,7 +33,11 @@ enum FilePresentation {
     /// this answers "which picture", the cell answers "with what on top of it".
     static func icon(for node: FileNode) -> Icon {
         guard node.kind != .symbolicLink else { return linkIcon(node) }
-        return icon(kind: node.kind, name: node.name)
+        let icon = icon(kind: node.kind, name: node.name)
+        if case .artwork("folder") = icon, let count = node.directoryEntryCount, count > 0 {
+            return .artwork("folder-filled")
+        }
+        return icon
     }
 
     /// What a link points at, drawn as that.
@@ -60,14 +64,7 @@ enum FilePresentation {
         let ext = (name as NSString).pathExtension.lowercased()
         switch kind {
         case .directory:
-            // A bundle is a directory the user thinks of as one thing, and
-            // showing `Foo.app` as a folder hides exactly the fact that makes
-            // it interesting on a jailbroken device.
-            switch ext {
-            case "app": return .artwork("application")
-            case "kext", "framework": return .artwork("kext")
-            default: return .artwork("folder")
-            }
+            return FileTypeArtwork.packageIcon(extension: ext) ?? .artwork("folder")
         case .symbolicLink:
             // Unreachable: `icon(for:)` sends links to `linkIcon` and a
             // resolved kind is never a link. Here so the switch is total.
@@ -81,32 +78,10 @@ enum FilePresentation {
         // for the viewer — a crash report opens as text — but draw as the
         // thing a person recognises them as.
         switch ext {
-        case "ttf", "ttc", "otf", "dfont": return .artwork("font")
         case "ips", "crash", "panic", "hang", "spin", "diag": return .artwork("report")
         default: break
         }
-        // By name alone: permissions do not identify content, since new user
-        // files default to 0777, and a Mach-O without an extension is found
-        // by `FilePresentation.picture`.
-        switch FileFormat.detect(name: name) {
-        case .propertyList: return .artwork("plist")
-        case .machO: return .artwork("executable")
-        case .archive: return .artwork("archive")
-        case .image: return .artwork("image")
-        case .audio: return .artwork("audio")
-        case .video: return .artwork("video")
-        case .pdf: return .artwork("pdf")
-        case .text: return .artwork("text")
-        case .document, .sqlite, .binary, nil:
-            // A declared type the app has no artwork for — an office document
-            // — is drawn by the device. A type the OS declares nothing for,
-            // none included, gets the app's own page: the device's picture of
-            // it is a blank tile, which reads as a missing picture, and every
-            // undeclared extension sharing one picture keeps
-            // `backup.1 … backup.99999` from making a hundred thousand of them.
-            let declared = UTType(filenameExtension: ext).map { !$0.isDynamic } ?? false
-            return declared ? .device(ext) : .artwork("document")
-        }
+        return FileTypeArtwork.icon(extension: ext, format: FileFormat.detect(name: name))
     }
 
     /// The icon as a drawable image, at the size a row draws it.
@@ -128,31 +103,30 @@ enum FilePresentation {
     /// A picture named outright, for one that is not a node's: a folder
     /// behind a tab, a clipboard entry that no longer exists.
     @MainActor
-    static func image(for icon: Icon) -> UIImage? {
+    static func image(for icon: Icon, large: Bool = false) -> UIImage? {
         switch icon {
         case let .device(type):
             return DeviceIcons.image(for: type)
         case let .artwork(name):
-            if let hit = artworkCache[name] {
-                return hit
-            }
-            // `UIImage(named:)` caches the bitmap; this skips the
-            // rendering-mode copy, which it does not.
-            let image = UIImage(named: "FileIcons/\(name)")?.withRenderingMode(.alwaysOriginal)
-            artworkCache[name] = image
-            return image
+            return artwork(named: name, large: large)
+        case let .labeled(name, label):
+            guard let base = artwork(named: name, large: large) else { return nil }
+            return FileTypeArtwork.labeledImage(base, label: label, key: "\(name)/\(large)/\(label)")
         }
     }
 
-    /// The picture at the properties page's size: the artwork's `-large` set
-    /// rather than the row's bitmap scaled up, which is a blur. The device's
-    /// is the cached one; `DeviceIcons.largeImage` resolves a sharper one.
     @MainActor
     static func largeImage(for icon: Icon) -> UIImage? {
-        switch icon {
-        case let .device(type): DeviceIcons.image(for: type)
-        case let .artwork(name): UIImage(named: "FileIcons/\(name)-large")?.withRenderingMode(.alwaysOriginal)
-        }
+        image(for: icon, large: true)
+    }
+
+    @MainActor
+    private static func artwork(named name: String, large: Bool) -> UIImage? {
+        if large { return UIImage(named: "FileIcons/\(name)-large")?.withRenderingMode(.alwaysOriginal) }
+        if let hit = artworkCache[name] { return hit }
+        let image = UIImage(named: "FileIcons/\(name)")?.withRenderingMode(.alwaysOriginal)
+        artworkCache[name] = image
+        return image
     }
 
     /// The side of the properties page's picture, in points;
@@ -165,8 +139,8 @@ enum FilePresentation {
     /// What the kind sort orders by. The extension, because that is what
     /// actually groups files a user recognises; the kind label would put every
     /// extensionless binary in one bucket named "File".
-    static func sortKind(for node: FileNode) -> String {
-        (node.name as NSString).pathExtension.lowercased()
+    static func sortKind(forName name: String) -> String {
+        (name as NSString).pathExtension.lowercased()
     }
 
     /// A name as a one-line label can show it. A name may hold any byte but
@@ -230,24 +204,16 @@ enum FilePresentation {
         ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
     }
 
-    /// Empty rather than a placeholder when the timestamp is zero, for the same
-    /// reason as `sizeLabel`.
-    ///
-    /// A date/time *style* and never a format string: the order of the fields,
-    /// the separators and the era are all the locale's business, and a format
-    /// string spells `2026/8/13` in a language that writes `2026年8月13日`.
     static func dateLabel(_ epochSeconds: Double) -> String {
         guard epochSeconds > 0 else { return "" }
         return dateFormatter.string(from: Date(timeIntervalSince1970: epochSeconds))
     }
 
-    /// Cached, and deliberately so: a list cell is configured on every scroll
-    /// tick and building a `DateFormatter` costs more than everything else the
-    /// cell does put together.
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "yyyy/MM/dd HH:mm"
         return formatter
     }()
 }

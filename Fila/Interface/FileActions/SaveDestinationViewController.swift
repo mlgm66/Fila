@@ -16,6 +16,7 @@ final class SaveDestinationViewController: UIViewController {
         /// Files are listed too and tapping one is the answer; the checkmark
         /// still answers with the folder being shown. For a symlink target.
         let picksFiles: Bool
+        let choosesFolder: Bool
         let fileTypes: Set<String>?
         let confirm: (URL) -> Void
 
@@ -24,6 +25,7 @@ final class SaveDestinationViewController: UIViewController {
             fileName: String?,
             message: String?,
             picksFiles: Bool,
+            choosesFolder: Bool,
             fileTypes: Set<String>? = nil,
             confirm: @escaping (URL) -> Void,
         ) {
@@ -32,6 +34,7 @@ final class SaveDestinationViewController: UIViewController {
             namesFile = fileName != nil
             self.message = message
             self.picksFiles = picksFiles
+            self.choosesFolder = choosesFolder
             self.fileTypes = fileTypes
             self.confirm = confirm
         }
@@ -83,7 +86,7 @@ final class SaveDestinationViewController: UIViewController {
             target: self,
             action: #selector(commit),
         )
-        item.accessibilityLabel = selection.picksFiles
+        item.accessibilityLabel = selection.picksFiles || selection.choosesFolder
             ? String(localized: "Choose This Folder")
             : String(localized: "Save Here")
         return item
@@ -101,6 +104,7 @@ final class SaveDestinationViewController: UIViewController {
         fileName: String? = nil,
         message: String? = nil,
         picksFiles: Bool = false,
+        choosesFolder: Bool = false,
         fileTypes: Set<String>? = nil,
         link: any LocalFileAccess,
         confirm: @escaping (URL) -> Void,
@@ -113,6 +117,7 @@ final class SaveDestinationViewController: UIViewController {
                 fileName: fileName,
                 message: message,
                 picksFiles: picksFiles || fileTypes != nil,
+                choosesFolder: choosesFolder,
                 fileTypes: fileTypes,
                 confirm: confirm,
             ),
@@ -125,8 +130,12 @@ final class SaveDestinationViewController: UIViewController {
         self.link = link
         self.selection = selection
         super.init(nibName: nil, bundle: nil)
-        title = selection.fileTypes != nil ? String(localized: "Choose Audio File")
-            : selection.picksFiles ? String(localized: "Choose Link Target") : String(localized: "Save To")
+        if selection.choosesFolder {
+            title = String(localized: "Choose Folder")
+        } else {
+            title = selection.fileTypes != nil ? String(localized: "Choose Audio File")
+                : selection.picksFiles ? String(localized: "Choose Link Target") : String(localized: "Save To")
+        }
         navigationItem.largeTitleDisplayMode = .never
         navigationItem.backButtonDisplayMode = .minimal
         navigationItem.leftBarButtonItem = isRoot ? cancelItem : nil
@@ -259,17 +268,11 @@ final class SaveDestinationViewController: UIViewController {
             && (selection.name.map(Self.isValidName) ?? true)
         cancelItem.isEnabled = availability != .creatingFolder
         menuItem.isEnabled = availability != .creatingFolder
-        menuItem.menu = UIMenu(children: FilaMenu.groups([
-            UIMenu(
-                title: String(localized: "Go"),
-                image: UIImage(systemName: "arrow.right.circle"),
-                // Folders only: a picker cannot choose a catalogue or a share.
-                children: FilaMenu.destinations(
-                    goToPath: { [weak self] in self?.promptGoToPath() },
-                    open: { [weak self] path in self?.showAncestor(URL(fileURLWithPath: path, isDirectory: true)) },
-                    openLocation: nil,
-                ),
-            ),
+        let destinations = FilaMenu.folderDestinations(
+            goToPath: { [weak self] in self?.promptGoToPath() },
+            open: { [weak self] path in self?.showAncestor(URL(fileURLWithPath: path, isDirectory: true)) },
+        )
+        menuItem.menu = UIMenu(children: destinations + FilaMenu.groups([
             UIAction(
                 title: String(localized: "New Folder"),
                 image: UIImage(systemName: "folder.badge.plus"),
@@ -282,7 +285,7 @@ final class SaveDestinationViewController: UIViewController {
                 self?.cancel()
             },
         ]))
-        navigationItem.rightBarButtonItems = selection.fileTypes == nil ? [confirmItem, menuItem] : [menuItem]
+        navigationItem.rightBarButtonItems = selection.fileTypes == nil ? [menuItem, confirmItem] : [menuItem]
         navigationItem.hidesBackButton = availability == .creatingFolder
         list.isUserInteractionEnabled = availability != .creatingFolder
         pathBar.isUserInteractionEnabled = availability != .creatingFolder
@@ -360,7 +363,9 @@ final class SaveDestinationViewController: UIViewController {
                     let title: String = if selection.fileTypes != nil {
                         String(localized: "No audio files. Choose a different folder.")
                     } else {
-                        selection.picksFiles ? String(localized: "This folder is empty. You can still choose it.") : String(localized: "No subfolders. You can still save here.")
+                        selection.picksFiles || selection.choosesFolder
+                            ? String(localized: "This folder is empty. You can still choose it.")
+                            : String(localized: "No subfolders. You can still save here.")
                     }
                     list.backgroundView = StatusView(content: .message(symbol: "folder", title: title))
                 }
@@ -426,7 +431,7 @@ final class SaveDestinationViewController: UIViewController {
                 return
             }
             createFolder(named: name)
-        }.typingLiterally()
+        }.typingLiterally().withFilledAlertButtons()
         present(alert, animated: true)
     }
 
@@ -440,7 +445,7 @@ final class SaveDestinationViewController: UIViewController {
         ) { [weak self] path in
             guard let self, path.hasPrefix("/") else { return }
             showAncestor(URL(fileURLWithPath: path, isDirectory: true))
-        }.typingLiterally()
+        }.typingLiterally().withFilledAlertButtons()
         present(alert, animated: true)
     }
 

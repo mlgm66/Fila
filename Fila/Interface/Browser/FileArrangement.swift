@@ -9,6 +9,7 @@ struct FileArrangement: Sendable {
     var showsHidden: Bool
     var sortKey: FileSortKey
     var ascending: Bool
+    var foldersFirst: Bool
     /// Names being deleted or put back: gone from the list from the tap on,
     /// whatever a listing read while the job ran.
     var excluded: Set<String> = []
@@ -25,25 +26,49 @@ struct FileArrangement: Sendable {
         if !showsHidden {
             items.removeAll { $0.isHidden && !revealed.contains($0.name) }
         }
-        return items.sorted(by: precedes)
+        let sort = FileOrdering(key: sortKey, ascending: ascending, foldersFirst: foldersFirst)
+        return items.sorted { sort.compare(.init(node: $0), .init(node: $1)) == .orderedAscending }
+    }
+}
+
+struct FileOrdering: Sendable {
+    struct Entry {
+        let name: String
+        let folder: Bool
+        let modified: Double
+        let size: Int64
+
+        init(name: String, folder: Bool, modified: Double, size: Int64) {
+            self.name = name
+            self.folder = folder
+            self.modified = modified
+            self.size = size
+        }
+
+        init(node: FileNode) {
+            self.init(name: node.name, folder: node.isNavigable, modified: node.modified, size: node.size)
+        }
     }
 
-    /// Directories first regardless of direction — reversing that puts the way
-    /// out of a folder at the bottom of a hundred thousand files.
-    private func precedes(_ lhs: FileNode, _ rhs: FileNode) -> Bool {
-        if lhs.isNavigable != rhs.isNavigable {
-            return lhs.isNavigable
+    var key: FileSortKey
+    var ascending: Bool
+    var foldersFirst: Bool
+
+    func compare(_ lhs: Entry, _ rhs: Entry) -> ComparisonResult {
+        if foldersFirst, lhs.folder != rhs.folder {
+            return lhs.folder ? .orderedAscending : .orderedDescending
         }
-        let order: ComparisonResult = switch sortKey {
+        let order: ComparisonResult = switch key {
         case .name: lhs.name.localizedStandardCompare(rhs.name)
         case .date: compare(lhs.modified, rhs.modified)
         case .size: compare(lhs.size, rhs.size)
-        case .kind: FilePresentation.sortKind(for: lhs).compare(FilePresentation.sortKind(for: rhs))
+        case .kind: FilePresentation.sortKind(forName: lhs.name).compare(FilePresentation.sortKind(forName: rhs.name))
         }
-        guard order != .orderedSame else {
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        if order == .orderedSame {
+            return lhs.name.localizedStandardCompare(rhs.name)
         }
-        return ascending ? order == .orderedAscending : order == .orderedDescending
+        if ascending { return order }
+        return order == .orderedAscending ? .orderedDescending : .orderedAscending
     }
 
     private func compare<T: Comparable>(_ lhs: T, _ rhs: T) -> ComparisonResult {

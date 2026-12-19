@@ -93,20 +93,19 @@ final class LocalFileServiceAdapter: FileService, @unchecked Sendable {
         let source = absolutePath(path)
         let input = try await access.open(source, flags: O_RDONLY)
         defer { close(input) }
-        // What was opened, not what was named: `open` follows a symlink and
-        // adds `O_NONBLOCK`, so a device or a fifo would come back as a
-        // descriptor that never reaches end of file or reads `EAGAIN`. Only a
-        // regular file has contents to copy, and its size is the honest
-        // expectation — `details` would have measured the link.
-        var status = stat()
-        guard fstat(input, &status) == 0 else { throw FilaFailure(errno: errno, path: source) }
-        guard status.st_mode & S_IFMT == S_IFREG else {
-            throw FilaFailure(errno: status.st_mode & S_IFMT == S_IFDIR ? EISDIR : EINVAL, path: source)
-        }
-        let expected = Int64(status.st_size)
+        let expected = try Self.regularFileSize(input, path: source)
         try await DescriptorIO.blocking { isCancelled in
             try Self.pump(from: input, to: descriptor, expected: expected, isCancelled: isCancelled, progress: progress)
         }
+    }
+
+    private static func regularFileSize(_ descriptor: Int32, path: String) throws -> Int64 {
+        var status = stat()
+        guard fstat(descriptor, &status) == 0 else { throw FilaFailure(errno: errno, path: path) }
+        guard status.st_mode & S_IFMT == S_IFREG else {
+            throw FilaFailure(errno: status.st_mode & S_IFMT == S_IFDIR ? EISDIR : EINVAL, path: path)
+        }
+        return Int64(status.st_size)
     }
 
     /// Blocking: runs off the cooperative pool.
@@ -189,27 +188,17 @@ extension LocalFileServiceAdapter: WritableFileService, DescriptorFileService {
         // since the plan — opened as root, the link would carry a file the
         // user could not read out of the device under the planned name.
         let descriptor = try await access.open(source, flags: O_RDONLY | O_NOFOLLOW)
-        // As in `copyContents`: only a regular file has contents to carry.
-        var status = stat()
-        guard fstat(descriptor, &status) == 0 else {
-            let code = errno
+        do {
+            _ = try Self.regularFileSize(descriptor, path: source)
+            return descriptor
+        } catch {
             close(descriptor)
-            throw FilaFailure(errno: code, path: source)
+            throw error
         }
-        guard status.st_mode & S_IFMT == S_IFREG else {
-            close(descriptor)
-            throw FilaFailure(errno: status.st_mode & S_IFMT == S_IFDIR ? EISDIR : EINVAL, path: source)
-        }
-        return descriptor
     }
 
     func createDirectory(_ directory: ServicePath) async throws {
-        let path = absolutePath(directory)
-        do {
-            try await access.create(.directory, at: path)
-        } catch let failure as FilaFailure {
-            throw Self.classify(failure, at: directory)
-        }
+        try await classifying(directory) { try await access.create(.directory, at: absolutePath(directory)) }
     }
 
     func writeFile(
@@ -280,19 +269,11 @@ extension LocalFileServiceAdapter: WritableFileService, DescriptorFileService {
     }
 
     func removeFile(_ path: ServicePath) async throws {
-        do {
-            try await access.remove(absolutePath(path), directory: false)
-        } catch let failure as FilaFailure {
-            throw Self.classify(failure, at: path)
-        }
+        try await classifying(path) { try await access.remove(absolutePath(path), directory: false) }
     }
 
     func removeEmptyDirectory(_ path: ServicePath) async throws {
-        do {
-            try await access.remove(absolutePath(path), directory: true)
-        } catch let failure as FilaFailure {
-            throw Self.classify(failure, at: path)
-        }
+        try await classifying(path) { try await access.remove(absolutePath(path), directory: true) }
     }
 
     func move(_ source: ServicePath, to destination: ServicePath, policy: PublishPolicy) async throws {
@@ -302,6 +283,14 @@ extension LocalFileServiceAdapter: WritableFileService, DescriptorFileService {
             // The syscall reports against the source name; what was missing
             // is the source, what was in the way is the destination.
             throw Self.classify(failure, at: failure.systemError == ENOENT ? source : destination)
+        }
+    }
+
+    private func classifying(_ path: ServicePath, _ body: () async throws -> Void) async throws {
+        do {
+            try await body()
+        } catch let failure as FilaFailure {
+            throw Self.classify(failure, at: path)
         }
     }
 

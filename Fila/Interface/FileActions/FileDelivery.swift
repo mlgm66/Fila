@@ -2,6 +2,7 @@ import AlertController
 import FilaBackendKit
 import FilaBackendUI
 import FilaClient
+import FilaFileOps
 import FilaProtocol
 import UIKit
 
@@ -23,6 +24,21 @@ extension FileReference {
 /// operation centre.
 @MainActor
 enum FileDelivery {
+    static func receive(_ path: String, into directory: String, mode: TransferMode, from root: UIViewController) async throws -> String {
+        let request = JobRequest(kind: mode == .move ? .move : .copy, sources: [path], destination: directory)
+        let center = FileSession.shared.operations
+        let outcome = try await center.awaitDelivery(request) { [weak root] identity in
+            try await nativeItem(request, center: center, identity: identity) { conflict in
+                var presenter = root
+                while let next = presenter?.presentedViewController { presenter = next }
+                return await center.waitForConflict(conflict, operation: identity, from: presenter)
+            }
+        }
+        guard let published = outcome.path else { throw FilaFailure(errno: EIO, path: directory) }
+        reportBackups(outcome.recoveryPaths)
+        return published
+    }
+
     /// Returns whether everything arrived. Items are carried in groups — the
     /// local ones, then each share's — and the first group that fails stops
     /// the rest. A failure is reported here; a cancellation, or a
@@ -114,31 +130,98 @@ enum FileDelivery {
     // MARK: - The two carriers
 
     private static func native(_ request: JobRequest, from presenter: UIViewController?) async -> Bool {
+        let mode: TransferMode = request.kind == .move ? .move : .copy
         let center = FileSession.shared.operations
-        let kind: OperationCenter.Kind = request.kind == .move ? .move : .copy
-        let subtitle = OperationCenter.describe(request.sources, destination: request.destination)
-        var outcome: FilaFailure
         do {
-            outcome = try await center.awaitJob(request, kind: kind, subtitle: subtitle, feedback: .silent)
-            if outcome.systemError == EEXIST, !request.overwrite {
-                guard await confirmReplacement(
-                    String.LocalizationValue("Items with the same names will be replaced, not moved to the trash. This cannot be undone. Non-empty folders cannot be replaced."),
-                    from: presenter,
-                ) else { return false }
-                var replacement = request
-                replacement.overwrite = true
-                outcome = try await center.awaitJob(replacement, kind: kind, subtitle: subtitle, feedback: .silent)
+            let receipt = try await center.awaitDelivery(request) { [weak presenter] identity in
+                let choose: (Conflict) async -> ConflictChoice? = {
+                    await center.waitForConflict($0, operation: identity, from: presenter)
+                }
+                if request.sources.count == 1 {
+                    return try await nativeItem(request, center: center, identity: identity, choose: choose)
+                }
+                let outcome = try await center.awaitDeliveryJob(request, operation: identity)
+                guard outcome.code != .success else { return outcome }
+                guard isNativeConflict(outcome, kind: request.kind, singleItem: false) else { throw outcome }
+                var backups: [String] = []
+                for (index, source) in request.sources.enumerated() {
+                    var item = request
+                    item.sources = [source]
+                    do {
+                        let result = try await nativeItem(item, center: center, identity: identity, choose: choose)
+                        backups += result.recoveryPaths
+                    } catch var failure as FilaFailure {
+                        failure.recoveryPaths = backups + failure.recoveryPaths
+                        if index > 0, failure.code == .cancelled {
+                            failure.code = .operationFailed
+                            failure.reason = .partialTransfer
+                        }
+                        throw failure
+                    } catch is CancellationError where index > 0 {
+                        throw FilaFailure(code: .operationFailed, reason: .partialTransfer, recoveryPaths: backups)
+                    }
+                }
+                return FilaFailure(code: .success, recoveryPaths: backups)
             }
-        } catch let failure as FilaFailure {
-            outcome = failure
+            reportBackups(receipt.recoveryPaths)
+            return true
         } catch {
-            outcome = FilaFailure(code: .operationFailed)
+            if (error as? FilaFailure)?.code != .cancelled {
+                report(error, mode: mode, batch: request.sources.count > 1)
+            }
+            return false
         }
-        guard outcome.code != .success else { return true }
-        if outcome.code != .cancelled {
-            report(outcome, mode: request.kind == .move ? .move : .copy, batch: request.sources.count > 1)
+    }
+
+    private static func isNativeConflict(_ failure: FilaFailure, kind: FilaJobKind, singleItem: Bool) -> Bool {
+        switch failure.reason {
+        case .destinationExists, .differentItemKinds: true
+        case .sameLocation, .sameItem: kind == .copy
+        default: singleItem && failure.systemError == EEXIST
         }
-        return false
+    }
+
+    private static func nativeItem(
+        _ request: JobRequest, center: OperationCenter, identity: UUID, choose: (Conflict) async -> ConflictChoice?,
+    ) async throws -> FilaFailure {
+        let session = FileSession.shared
+        let hello = await session.ready()
+        guard hello.protocolVersion >= FilaProtocol.version else { throw FilaFailure(errno: ENOTSUP) }
+        let outcome = try await center.awaitDeliveryJob(request, operation: identity)
+        guard outcome.code != .success else { return outcome }
+        guard isNativeConflict(outcome, kind: request.kind, singleItem: true),
+              let target = outcome.path, let source = request.sources.first else { throw outcome }
+
+        let incoming = try await session.perform(retryOnDisconnect: true) { try await $0.details(of: source) }
+        let existing = try await session.perform(retryOnDisconnect: true) { try await $0.details(of: target) }
+        let conflict = Conflict(
+            name: incoming.node.name, directory: FilaPath.name(of: FilaPath.directory(of: target)),
+            bothFolders: incoming.node.kind == .directory && existing.node.kind == .directory,
+            sameItem: outcome.reason == .sameLocation || outcome.reason == .sameItem,
+            differentKinds: (incoming.node.kind == .directory) != (existing.node.kind == .directory),
+        )
+        guard let choice = await choose(conflict) else { throw FilaFailure(code: .cancelled) }
+        var resolved = request
+        switch choice {
+        case .cancel: throw FilaFailure(code: .cancelled)
+        case .rename: resolved.keepBoth = true
+        case .merge: resolved.folderConflict = .merge
+        case .replace:
+            if conflict.bothFolders { resolved.folderConflict = .replace }
+            else { resolved.overwrite = true }
+        }
+        let result = try await center.awaitDeliveryJob(resolved, operation: identity)
+        guard result.code != .success else { return result }
+        if choice == .merge, result.reason == .differentItemKinds, let path = result.path {
+            let nested = Conflict(name: conflict.name, directory: conflict.directory, nestedMismatch: FilaPath.name(of: path))
+            guard await choose(nested) == .rename else { throw FilaFailure(code: .cancelled) }
+            resolved.folderConflict = nil
+            resolved.keepBoth = true
+            let renamed = try await center.awaitDeliveryJob(resolved, operation: identity)
+            guard renamed.code == .success else { throw renamed }
+            return renamed
+        }
+        throw result
     }
 
     private static func transfer(
@@ -163,6 +246,84 @@ enum FileDelivery {
 
     // MARK: - Asking and telling
 
+    private static func reportBackups(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        FeedbackAlert.show(String(localized: "Saved with Backup"), message: FailureMessage.backupLocations(paths))
+    }
+
+    enum ConflictChoice: Sendable {
+        case merge, replace, rename, cancel
+    }
+
+    struct Conflict {
+        let name: String
+        let directory: String
+        var bothFolders = false
+        var sameItem = false
+        var differentKinds = false
+        var nestedMismatch: String?
+
+        private var title: String.LocalizationValue {
+            if nestedMismatch != nil { return "Folder Merge Conflict" }
+            if sameItem { return "Make a Copy in This Folder" }
+            if differentKinds { return "A File and Folder Have the Same Name" }
+            return bothFolders ? "Folder Already Exists" : "File Already Exists"
+        }
+
+        private var message: String.LocalizationValue {
+            if let nestedMismatch {
+                return "“\(nestedMismatch)” is a file on one side and a folder on the other. Rename “\(name)” to keep both folders."
+            }
+            if sameItem {
+                return "“\(name)” is already in “\(directory)”. Rename to create a copy."
+            }
+            if differentKinds {
+                return "“\(directory)” already contains “\(name)” as a different type of item. Rename to keep both."
+            }
+            if bothFolders {
+                return "“\(directory)” already contains “\(name)”.\n\nMerge adds new files, overwrites matching files, and keeps the other destination items. Replace keeps the previous folder beside the replacement as a backup. When replacing during a move across volumes, the source is also backed up beside its original location."
+            }
+            return "“\(directory)” already contains “\(name)”. Replacing it cannot be undone."
+        }
+
+        static func canPresent(from presenter: UIViewController?) -> Bool {
+            guard let presenter, let window = presenter.viewIfLoaded?.window,
+                  window.windowScene?.activationState == .foregroundActive,
+                  presenter.transitionCoordinator == nil else { return false }
+            var ancestor: UIViewController? = presenter
+            while let controller = ancestor {
+                guard controller.presentedViewController == nil, !controller.isBeingDismissed,
+                      controller.viewIfLoaded?.isHidden != true else { return false }
+                if let navigation = controller.navigationController, navigation.topViewController !== controller,
+                   controller.parent === navigation { return false }
+                ancestor = controller.parent
+            }
+            return true
+        }
+
+        func ask(
+            from presenter: UIViewController?, madeAlert: (AlertViewController) -> Void,
+        ) async -> ConflictChoice? {
+            guard let presenter, Self.canPresent(from: presenter) else { return nil }
+            return await CardQuestion.ask(whenGone: nil, from: presenter) { reply in
+                let alert = FilaAlertViewController(title: title, message: message) { context in
+                    let canReplace = !sameItem && !differentKinds && nestedMismatch == nil
+                    if bothFolders && canReplace {
+                        context.addAction(title: String.LocalizationValue("Merge"), role: .normal) { reply(context, .merge) }
+                        context.addAction(title: String.LocalizationValue("Replace"), role: .normal) { reply(context, .replace) }
+                    }
+                    context.addAction(title: String.LocalizationValue("Rename Automatically"), role: .normal) { reply(context, .rename) }
+                    if !bothFolders && canReplace {
+                        context.addAction(title: String.LocalizationValue("Replace"), role: .normal) { reply(context, .replace) }
+                    }
+                    context.addAction(title: String.LocalizationValue("Cancel"), role: .cancel) { reply(context, .cancel) }
+                }
+                madeAlert(alert)
+                return alert
+            }
+        }
+    }
+
     /// `batch`: part of the request may already have arrived, and the user
     /// should look before trying again.
     private static func report(_ failure: Error, mode: TransferMode, batch: Bool) {
@@ -170,7 +331,7 @@ enum FileDelivery {
         if let path = (failure as? FilaFailure)?.path {
             message += "\n\n" + path
         }
-        if batch {
+        if batch, (failure as? FilaFailure)?.reason != .partialTransfer {
             message += "\n\n" + String(localized: "Check the source and destination folders before trying again. Some items may already have been transferred.")
         }
         FeedbackAlert.show(
@@ -189,9 +350,9 @@ enum FileDelivery {
             ancestor = controller.parent
         }
         return await CardQuestion.ask(whenGone: false, from: presenter) { reply in
-            AlertViewController(title: String.LocalizationValue("Replace Existing Items?"), message: message) { context in
-                context.addAction(title: String.LocalizationValue("Cancel")) { reply(context, false) }
-                context.addAction(title: String.LocalizationValue("Replace"), attribute: .accent) { reply(context, true) }
+            FilaAlertViewController(title: String.LocalizationValue("Replace Existing Items?"), message: message) { context in
+                context.addAction(title: String.LocalizationValue("Cancel"), role: .cancel) { reply(context, false) }
+                context.addAction(title: String.LocalizationValue("Replace"), role: .normal) { reply(context, true) }
             }
         }
     }

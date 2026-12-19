@@ -38,10 +38,6 @@
         /// that `Content` stays a value that can be compared.
         public var action: (() -> Void)?
 
-        /// How long a file operation may run before its progress card is worth
-        /// presenting; one that finishes in a blink never shows the card. The
-        /// loading panel itself has no such delay: a spinner from the first frame
-        /// reads as the app working, a blank screen reads as it hanging.
         public static let revealDelay: TimeInterval = 0.35
 
         /// Centres the content in the band above the keyboard instead of the
@@ -56,6 +52,7 @@
             }
         }
 
+        private var pendingReveal: Task<Void, Never>?
         private let spinner = UIActivityIndicatorView(style: .large)
         private let symbolView = UIImageView()
         private let titleLabel = UILabel()
@@ -193,13 +190,7 @@
                 symbolView.image = artwork.flatMap { UIImage(named: "FileIcons/\($0)") }?.withRenderingMode(.alwaysOriginal)
                     ?? UIImage(systemName: symbol)
             }
-            // Stopping owns visibility too. A hidden but still-running indicator
-            // can reappear when UIKit resumes its animation after backgrounding.
-            if isLoading {
-                spinner.startAnimating()
-            } else {
-                spinner.stopAnimating()
-            }
+            updateLoadingVisibility(isLoading)
             symbolView.isHidden = isLoading
             titleLabel.text = title
             detailLabel.text = detail
@@ -214,6 +205,30 @@
             isAccessibilityElement = buttonTitle == nil
             accessibilityLabel = [title, detail].compactMap(\.self).joined(separator: ", ")
             accessibilityTraits = isLoading ? .updatesFrequently : .staticText
+        }
+
+        override public func didMoveToWindow() {
+            super.didMoveToWindow()
+            if case .loading = content { updateLoadingVisibility(true) }
+        }
+
+        private func updateLoadingVisibility(_ isLoading: Bool) {
+            guard isLoading, window != nil else {
+                pendingReveal?.cancel()
+                pendingReveal = nil
+                spinner.stopAnimating()
+                isHidden = isLoading
+                return
+            }
+            guard pendingReveal == nil, !spinner.isAnimating else { return }
+            isHidden = true
+            pendingReveal = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(StatusView.revealDelay * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                pendingReveal = nil
+                isHidden = false
+                spinner.startAnimating()
+            }
         }
 
         override public func updateConstraints() {
@@ -233,7 +248,6 @@
         /// list configuration clears its section background for that reason; a new
         /// caller that finds this panel invisible should check the same thing
         /// before assuming the panel is broken.
-        /// State changes are immediate; the indicator only animates its rotation.
         func showStatus(_ content: StatusView.Content?, action: (() -> Void)? = nil, followsKeyboard: Bool = false) {
             guard let content else {
                 guard backgroundView is StatusView else { return }
@@ -242,9 +256,13 @@
             }
             // The flag shapes the panel's constraints, and a panel is built once
             // per owner — so it only matters when the panel is first created.
-            let panel = backgroundView as? StatusView ?? StatusView(content: content, followsKeyboard: followsKeyboard)
+            if let panel = backgroundView as? StatusView {
+                panel.action = action
+                panel.content = content
+                return
+            }
+            let panel = StatusView(content: content, followsKeyboard: followsKeyboard)
             panel.action = action
-            panel.content = content
             backgroundView = panel
         }
     }

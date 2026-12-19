@@ -234,17 +234,12 @@ private final class RecordingAccess: LocalFileAccess, @unchecked Sendable {
         }
     }
 
-    var jobEvents: AsyncStream<JobUpdate> {
+    var jobEvents: JobUpdates {
         inner.jobEvents
     }
 
     var searchResults: AsyncStream<SearchUpdate> {
         inner.searchResults
-    }
-
-    var onLinkLost: (@Sendable () -> Void)? {
-        get { inner.onLinkLost }
-        set { inner.onLinkLost = newValue }
     }
 
     func hello() async throws -> LocalHello {
@@ -292,6 +287,12 @@ private final class RecordingAccess: LocalFileAccess, @unchecked Sendable {
         try await inner.replaceItem(at: target, withTemporary: temporary)
     }
 
+    func replaceItemWithBackup(
+        at target: String, withTemporary temporary: String, expecting version: FileVersion,
+    ) async throws -> FileReplacement {
+        try await inner.replaceItemWithBackup(at: target, withTemporary: temporary, expecting: version)
+    }
+
     func mountPoints() async throws -> [MountPoint] {
         try await inner.mountPoints()
     }
@@ -304,11 +305,11 @@ private final class RecordingAccess: LocalFileAccess, @unchecked Sendable {
         try await inner.extendedAttribute(name, at: path)
     }
 
-    func startJob(_ job: JobRequest) async throws -> UInt64 {
+    func startJob(_ job: JobRequest) async throws -> LocalJobID {
         try await inner.startJob(job)
     }
 
-    func cancelJob(_ identifier: UInt64) async throws {
+    func cancelJob(_ identifier: LocalJobID) async throws {
         try await inner.cancelJob(identifier)
     }
 

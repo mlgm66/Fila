@@ -52,7 +52,7 @@ struct FileTransferTests {
         )
     }
 
-    private func run(_ request: TransferRequest, progress: ReportLog = ReportLog()) async -> TransferOutcome {
+    private func run(_ request: TransferRequest, progress: CancelableLog<TransferProgressReport> = .init()) async -> TransferOutcome {
         await FileTransfer.run(request, staging: staging) { progress.append($0) }
     }
 
@@ -91,7 +91,7 @@ struct FileTransferTests {
     @Test
     func `A file is copied, verified, and both ends say so`() async throws {
         source.file("one.txt", contents: "hello")
-        let progress = ReportLog()
+        let progress = CancelableLog<TransferProgressReport>()
         let outcome = try await run(request(["one.txt"], mode: .copy), progress: progress)
         #expect(outcome.succeeded, "\(String(describing: outcome.failure))")
         #expect(outcome.publishedFiles == 1)
@@ -110,6 +110,31 @@ struct FileTransferTests {
     }
 
     @Test
+    func `Planning ends before copying and progress never goes backwards`() async throws {
+        _ = plantTree()
+        let progress = CancelableLog<TransferProgressReport>()
+        let outcome = try await run(request(["tree"], mode: .copy), progress: progress)
+        try #require(outcome.succeeded)
+        let reports = progress.reports
+        let start = try #require(reports.firstIndex { !$0.planning })
+        #expect(start > 0)
+        #expect(reports[start].bytesDone == 0)
+        #expect(reports[start].itemsDone == 0)
+        #expect(reports[..<start].allSatisfy { $0.bytesDone == 0 && $0.itemsDone == 0 })
+        let carrying = reports[start...]
+        #expect(carrying.allSatisfy { !$0.planning })
+        for (previous, current) in zip(carrying, carrying.dropFirst()) {
+            #expect(current.bytesDone >= previous.bytesDone)
+            #expect(current.itemsDone >= previous.itemsDone)
+            #expect(current.bytesTotal == previous.bytesTotal)
+            #expect(current.itemsTotal == previous.itemsTotal)
+        }
+        let last = try #require(carrying.last)
+        #expect(last.bytesDone == last.bytesTotal)
+        #expect(last.itemsDone == last.itemsTotal)
+    }
+
+    @Test
     func `A tree is copied with its hierarchy and its empty directories`() async throws {
         let big = plantTree()
         let outcome = try await run(request(["tree"], mode: .copy))
@@ -122,7 +147,7 @@ struct FileTransferTests {
     @Test
     func `A staged source counts both legs and leaves the staging directory empty`() async throws {
         let big = plantTree()
-        let progress = ReportLog()
+        let progress = CancelableLog<TransferProgressReport>()
         let staged = StagedService(inner: adapter(source))
         let outcome = try await run(request(["tree"], mode: .copy, source: staged), progress: progress)
         #expect(outcome.succeeded, "\(String(describing: outcome.failure))")
@@ -298,7 +323,7 @@ struct FileTransferTests {
         let huge = Data(count: 48 * LocalFileServiceAdapter.chunkSize)
         source.file("first.txt", contents: "first")
         FileManager.default.createFile(atPath: source.path("huge.bin"), contents: huge)
-        let progress = ReportLog()
+        let progress = CancelableLog<TransferProgressReport>()
         let staged = StagedService(inner: adapter(source))
         // Roots are carried in the order given: the small one is published
         // before the large one starts, and the cancel lands inside the large.
@@ -313,6 +338,7 @@ struct FileTransferTests {
         }
         progress.cancelOnce = { task.cancel() }
         let outcome = await task.value
+        #expect(progress.cancelOnce == nil)
         #expect(outcome.wasCancelled, "\(String(describing: outcome.failure))")
         #expect(contents(destination, "first.txt") == Data("first".utf8), "published before the cancel")
         #expect(!names(destination).contains("huge.bin"))
@@ -327,7 +353,7 @@ struct FileTransferTests {
         source.file("one.txt", contents: "one")
         source.file("two.txt", contents: "two")
         let hooked = HookedService(inner: adapter(source))
-        let progress = ReportLog()
+        let progress = CancelableLog<TransferProgressReport>()
         let request = try request(["one.txt", "two.txt"], mode: .move, source: hooked)
         let task = Task {
             await FileTransfer.run(request, staging: staging) { progress.append($0) }
@@ -337,6 +363,7 @@ struct FileTransferTests {
         hooked.beforeRemoval = { _ in progress.cancelOnce?() }
         progress.cancelOnce = { task.cancel() }
         let outcome = await task.value
+        #expect(progress.cancelOnce == nil)
         #expect(outcome.wasCancelled, "\(String(describing: outcome.failure))")
         #expect(!outcome.succeeded)
         #expect(contents(destination, "one.txt") == Data("one".utf8))
@@ -383,24 +410,6 @@ struct FileTransferTests {
 }
 
 // MARK: - Wrappers
-
-final class ReportLog: @unchecked Sendable {
-    private let lock = NSLock()
-    private var log: [TransferProgressReport] = []
-    private var once: (@Sendable () -> Void)?
-    func append(_ report: TransferProgressReport) {
-        lock.lock(); log.append(report); lock.unlock()
-    }
-
-    var reports: [TransferProgressReport] {
-        lock.lock(); defer { lock.unlock() }; return log
-    }
-
-    var cancelOnce: (@Sendable () -> Void)? {
-        get { lock.lock(); defer { lock.unlock() }; defer { once = nil }; return once }
-        set { lock.lock(); once = newValue; lock.unlock() }
-    }
-}
 
 /// The adapter with hooks: what a remote can do between a read and a
 /// removal.

@@ -1,5 +1,8 @@
 import FilaBackendKit
+import FilaFileOps
+import FilaFormats
 import FilaLog
+import FilaProtocol
 import Foundation
 
 extension Notification.Name {
@@ -9,15 +12,13 @@ extension Notification.Name {
     /// presenting controller's appearance callbacks, so there is nothing else
     /// that would tell them.
     static let filaPreferencesChanged = Notification.Name("wiki.qaq.fila.preferences")
+    static let filaTagResultsPresentationChanged = Notification.Name("wiki.qaq.fila.tagResultsPresentation")
 }
 
 /// Where the browser opens on launch. `AppPreferences.launchDirectory` resolves
 /// it — the value is a choice; what was last visited is the local backend's.
 ///
-/// Stored as one string, and a folder stores its own absolute path. The three
-/// fixed answers are words and a folder is a path, so the two can never be
-/// confused for one another and no second defaults key has to be kept in step
-/// with this one.
+/// 固定选项和目录共用一个存储键，目录在读写时按当前文件系统解析。
 enum LaunchLocation: RawRepresentable, Equatable {
     case root
     case home
@@ -60,61 +61,172 @@ final class AppPreferences {
 
     private init() {}
 
-    // MARK: - Browsing
-
-    var launchLocation: LaunchLocation {
-        get { defaults.string(forKey: "launchLocation").flatMap(LaunchLocation.init) ?? .lastVisited }
-        set { defaults.set(newValue.rawValue, forKey: "launchLocation") }
+    private func bool(_ key: String, default value: Bool) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? value
     }
 
-    /// Where the browser opens.
-    ///
-    /// `/var/mobile` rather than `NSHomeDirectory()`: the app's own container
-    /// is the one directory a root file manager's user is *not* looking for.
-    /// Checked rather than assumed, because the Mac development loop has no
-    /// such directory and launching into one the daemon cannot list would look
-    /// like the daemon being broken.
+    // MARK: - Browsing
+
+    struct MountVisibility: Codable {
+        var order: [String] = []
+        var hidden: Set<String> = []
+    }
+
+    func mountVisibility(for backend: String) -> MountVisibility {
+        guard let data = defaults.data(forKey: "mountVisibility." + backend),
+              let value = try? JSONDecoder().decode(MountVisibility.self, from: data) else { return MountVisibility() }
+        return value
+    }
+
+    func saveMountVisibility(_ value: MountVisibility, for backend: String) throws {
+        defaults.set(try JSONEncoder().encode(value), forKey: "mountVisibility." + backend)
+        NotificationCenter.default.post(name: .filaPreferencesChanged, object: nil)
+    }
+
+    var collapsedSidebarSections: Set<String> {
+        get { Set(defaults.stringArray(forKey: "collapsedSidebarSections") ?? []) }
+        set { defaults.set(newValue.sorted(), forKey: "collapsedSidebarSections") }
+    }
+
+    var launchLocation: LaunchLocation {
+        get {
+            defaults.string(forKey: "launchLocation")
+                .flatMap(FileSession.shared.local.restoredNavigationPath)
+                .flatMap(LaunchLocation.init) ?? .lastVisited
+        }
+        set {
+            let path = FileSession.shared.local.storedNavigationPath(newValue.rawValue)
+            defaults.set(path, forKey: "launchLocation")
+        }
+    }
+
     var launchDirectory: String {
         let session = FileSession.shared
-        if case .local(.container) = session.hello?.backend {
-            // A restored external path may have lost its temporary grant.
-            // Start at the sandboxed backend's own root; explicit navigation
-            // can still ask for other paths and receive the real permission
-            // error.
-            return session.local.rootPath
-        }
         switch launchLocation {
         case .root: return session.local.rootPath
-        case .home: return FileManager.default.fileExists(atPath: "/var/mobile") ? "/var/mobile" : session.local.rootPath
+        case .home:
+            if case .local(.container) = session.hello?.backend { return session.local.rootPath }
+            return "/var/mobile"
         case .lastVisited: return session.lastDirectoryPath
-        // Not checked for existence: `mobile` cannot stat every directory root
-        // can open, so a check would refuse exactly the folders this file
-        // manager exists for. A folder that really is gone fails in the
-        // browser, where the error says which path and why.
         case let .folder(path): return path
         }
     }
 
+    var foldersFirst: Bool {
+        get { bool("foldersFirst", default: true) }
+        set {
+            guard newValue != foldersFirst else { return }
+            defaults.set(newValue, forKey: "foldersFirst")
+            NotificationCenter.default.post(name: .filaFoldersFirstChanged, object: nil)
+        }
+    }
+
+    struct TagResultsPresentation: Codable, Equatable {
+        var layout: BrowserLayout = .list
+        var sortKey: FileSortKey = .name
+        var ascending = true
+    }
+
+    var tagResultsPresentation: TagResultsPresentation {
+        get {
+            guard let data = defaults.data(forKey: "tagResultsPresentation"),
+                  let value = try? JSONDecoder().decode(TagResultsPresentation.self, from: data) else {
+                return TagResultsPresentation()
+            }
+            return value
+        }
+        set {
+            guard newValue != tagResultsPresentation, let data = try? JSONEncoder().encode(newValue) else { return }
+            defaults.set(data, forKey: "tagResultsPresentation")
+            NotificationCenter.default.post(name: .filaTagResultsPresentationChanged, object: nil)
+        }
+    }
+
+    var searchesSubfolders: Bool {
+        get { defaults.bool(forKey: "searchesSubfolders") }
+        set { defaults.set(newValue, forKey: "searchesSubfolders") }
+    }
+
     // MARK: - File operations
+
+    var customImportDirectory: String? {
+        get {
+            guard let path = defaults.string(forKey: "importDirectory") else { return nil }
+            if path.utf8.first == UInt8(ascii: "/") { return path }
+            return FilaPath.join(FileSession.shared.local.documentsPath, path)
+        }
+        set {
+            guard let path = newValue else {
+                defaults.removeObject(forKey: "importDirectory")
+                return
+            }
+            let documents = FileSession.shared.local.documentsPath
+            let base = (try? FilaPath.resolve(documents)) ?? documents
+            let folder = (try? FilaPath.resolve(path)) ?? path
+            if folder == base {
+                defaults.removeObject(forKey: "importDirectory")
+            } else if FilaGuard.isAncestor(base, of: folder) {
+                let relative = String(decoding: folder.utf8.dropFirst(base.utf8.count + 1), as: UTF8.self)
+                defaults.set(relative, forKey: "importDirectory")
+            } else {
+                defaults.set(path, forKey: "importDirectory")
+            }
+        }
+    }
 
     /// The regular delete action follows this choice; items already in the trash
     /// are always deleted permanently.
     var usesTrash: Bool {
-        get { defaults.object(forKey: "usesTrash") as? Bool ?? true }
+        get { bool("usesTrash", default: true) }
         set { defaults.set(newValue, forKey: "usesTrash") }
     }
 
     /// Text viewer: soft-wrap long lines. Off is what a log or a minified
     /// file wants; on is what everything else wants.
     var wrapsLines: Bool {
-        get { defaults.object(forKey: "wrapsLines") as? Bool ?? true }
+        get { bool("wrapsLines", default: true) }
         set { defaults.set(newValue, forKey: "wrapsLines") }
     }
 
     /// Text viewer: colour by grammar. Off reads a file as plain text.
     var highlightsSyntax: Bool {
-        get { defaults.object(forKey: "highlightsSyntax") as? Bool ?? true }
+        get { bool("highlightsSyntax", default: true) }
         set { defaults.set(newValue, forKey: "highlightsSyntax") }
+    }
+
+    enum ArchiveTapAction: String, CaseIterable {
+        case browse
+        case extract
+    }
+
+    var archiveTapAction: ArchiveTapAction {
+        get { defaults.string(forKey: "archiveTapAction").flatMap(ArchiveTapAction.init) ?? .extract }
+        set { defaults.set(newValue.rawValue, forKey: "archiveTapAction") }
+    }
+
+    var associatedFormats: [String: FileFormat] {
+        fileAssociations.compactMapValues(FileFormat.init(rawValue:))
+    }
+
+    func associatedFormat(for association: FileAssociation) -> FileFormat? {
+        guard let raw = fileAssociations[association.suffix], let format = FileFormat(rawValue: raw),
+              association.formats.contains(format) else { return nil }
+        return format
+    }
+
+    func associatedFormat(for name: String) -> FileFormat? {
+        FileAssociation.matching(name).flatMap { associatedFormat(for: $0) }
+    }
+
+    func setAssociatedFormat(_ format: FileFormat?, for association: FileAssociation) {
+        guard format.map(association.formats.contains) ?? true else { return }
+        var associations = fileAssociations
+        associations[association.suffix] = format?.rawValue
+        defaults.set(associations, forKey: "fileAssociations")
+    }
+
+    private var fileAssociations: [String: String] {
+        defaults.dictionary(forKey: "fileAssociations") as? [String: String] ?? [:]
     }
 
     // MARK: - Scripts
@@ -125,7 +237,7 @@ final class AppPreferences {
     /// the line is wrong: a script that means the system's own interpreter,
     /// on a bootstrap that ships a different one under the same name.
     var redirectsScriptInterpreters: Bool {
-        get { defaults.object(forKey: "redirectsScriptInterpreters") as? Bool ?? true }
+        get { bool("redirectsScriptInterpreters", default: true) }
         set { defaults.set(newValue, forKey: "redirectsScriptInterpreters") }
     }
 
@@ -200,7 +312,7 @@ final class AppPreferences {
     /// default, and even on it only buys the background grace period — see
     /// `FileSharingServer.applicationWillResign`.
     var keepsServerRunningInBackground: Bool {
-        get { defaults.object(forKey: "serverBackground") as? Bool ?? false }
+        get { bool("serverBackground", default: false) }
         set { defaults.set(newValue, forKey: "serverBackground") }
     }
 
@@ -217,7 +329,7 @@ final class AppPreferences {
     /// clears what is already there — a switch that stops adding but leaves
     /// the history behind has not done what its label says.
     var recordsRecents: Bool {
-        get { defaults.object(forKey: "recordsRecents") as? Bool ?? true }
+        get { bool("recordsRecents", default: true) }
         set {
             defaults.set(newValue, forKey: "recordsRecents")
             for backend in BackendComposition.fileBackends {

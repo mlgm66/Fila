@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreVideo
+import FilaFormats
 @testable import FilaMedia
 import Foundation
 import Testing
@@ -47,6 +48,42 @@ struct DescriptorAssetTests {
             let info = try await FileMediaInformation.read(descriptor: descriptor, name: file.lastPathComponent)
             #expect(try abs(#require(info.duration) - 1) < 0.01)
             #expect(info.width == nil && info.height == nil && info.frameRate == nil)
+        }
+    }
+
+    @Test
+    func `CAF audio samples load through a descriptor regardless of the filename`() async throws {
+        try await withScratchAsync { directory in
+            let file = directory.appendingPathComponent("tone.caf")
+            let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44100))
+            buffer.frameLength = 44100
+            let samples = try #require(buffer.floatChannelData)[0]
+            for index in 0 ..< Int(buffer.frameLength) {
+                samples[index] = sin(Float(index) * .pi * 2 * 440 / 44100) * 0.25
+            }
+            do {
+                let writer = try AVAudioFile(forWriting: file, settings: format.settings)
+                try writer.write(from: buffer)
+            }
+
+            let header = try Data(Data(contentsOf: file).prefix(FileFormat.detectionByteCount))
+            for name in ["tone.CAF", "recording", "recording.wav"] {
+                #expect(FileFormat.detect(head: header, name: name) == .audio)
+                let media = try DescriptorAsset(descriptor: openForReading(file), name: name)
+                let duration = try await media.asset.load(.duration)
+                #expect(abs(duration.seconds - 1) < 0.01)
+                let tracks = try await media.asset.loadTracks(withMediaType: .audio)
+                let track = try #require(tracks.first)
+                let reader = try AVAssetReader(asset: media.asset)
+                let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                ])
+                reader.add(output)
+                #expect(reader.startReading())
+                let firstBuffer = try #require(output.copyNextSampleBuffer())
+                #expect(firstBuffer.numSamples > 0)
+            }
         }
     }
 

@@ -24,6 +24,7 @@ extension FileBrowserViewController {
 
     func contextMenu(for node: FileNode) -> UIMenu {
         let path = path(of: node)
+        let actions = fileActions
         var file: [UIMenuElement] = []
         // Only folders: a tab is somewhere to be, and "open this PNG in a new
         // tab" has no answer that is not a viewer with no way back. Not in the
@@ -31,14 +32,7 @@ extension FileBrowserViewController {
         if node.isNavigable, !isTrash {
             // Alone in its group: a folder's menu leads with where else the
             // folder can go, then everything that acts on it here.
-            file.append(UIMenu(options: .displayInline, children: [
-                UIAction(
-                    title: String(localized: "Open in New Tab"),
-                    image: UIImage(systemName: "plus.square.on.square"),
-                ) { [weak self] _ in
-                    self?.shell?.openInNewTab(path)
-                },
-            ]))
+            file += FilaMenu.groups([actions.openInNewTabAction(for: path)])
         }
         // A link's row now draws its target's icon, so "where does this
         // actually go" is the question the row raises and this is the answer to
@@ -67,20 +61,20 @@ extension FileBrowserViewController {
 
         // No title: the menu was opened on the row, and its name is the row.
         return UIMenu(
-            children: fileActions.menuElements(
+            children: actions.menuElements(
                 for: path,
                 node: node,
                 additional: file,
                 select: isEditing ? nil : { [weak self] in self?.select(node) },
                 preview: { [weak self] in self?.preview(node) },
-            ),
+            ).combined,
         )
     }
 
     /// Takes the trash's place in the folder menu, where New would be. Not
     /// while the listing still streams: emptying what has arrived so far
     /// would leave the rest with a confirmation that named the wrong count.
-    func emptyTrashAction() -> UIAction {
+    private func emptyTrashAction() -> UIAction {
         UIAction(
             title: String(localized: "Empty Trash"),
             image: UIImage(systemName: "trash"),
@@ -113,47 +107,24 @@ extension FileBrowserViewController {
         return URL(fileURLWithPath: joined).standardizedFileURL.path
     }
 
-    /// The ellipsis menu, top to bottom: what acts on this folder, then its
-    /// display as two switches, then creating something, then where to go.
-    ///
-    /// "More" used to hold the row actions one level down, and View and Hidden
-    /// Files were two-option submenus of a two-option kind: a menu that is
-    /// opened for a folder should say what can be done with it in its first
-    /// group, and a choice of two belongs in one switch, not a submenu.
-    func browserMenuElements(folderAction: UIMenuElement, selectAction: UIAction) -> [UIMenuElement] {
-        let actions: [UIMenuElement] = [
-            selectAction,
-            favoriteToggleAction(keepsMenuOpen: true),
+    func browserMenuElements(selectAction: UIAction) -> [UIMenuElement] {
+        let navigation: [UIMenuElement] = [
+            favoriteToggleAction(),
+            fileActions.openInNewTabAction(for: directory),
             UIAction(
-                title: String(localized: "Open in New Tab"),
-                image: UIImage(systemName: "plus.square.on.square"),
-            ) { [weak self] _ in
-                guard let self else { return }
-                shell?.openInNewTab(directory)
-            },
+                title: String(localized: "Go to Path…"),
+                image: UIImage(systemName: "arrow.right.circle"),
+            ) { [weak self] _ in self?.promptGoToPath() },
         ]
         let display: [UIMenuElement] = [
             layoutToggleAction(),
             hiddenFilesToggleAction(),
-            UIMenu(
-                title: String(localized: "Sort By"),
-                image: UIImage(systemName: "arrow.up.arrow.down"),
-                children: sortMenuElements(),
-            ),
         ]
-        // Collapsed, the leading bookmark opens the Places page, so this menu
-        // need not offer the same destinations a second time. A wide layout
-        // keeps Go: there the bookmark only brings the column back.
-        let narrow = traitCollection.horizontalSizeClass == .compact
-        let navigation: [UIMenuElement] = [
-            narrow ? nil : UIMenu(
-                title: String(localized: "Go"),
-                image: UIImage(systemName: "arrow.right.circle"),
-                children: goMenuElements(),
-            ),
-            settingsMenuElement,
-        ].compactMap { $0 }
-        return FilaMenu.groups(actions, display, [folderAction], navigation)
+        let sort = sortMenu()
+        if isTrash {
+            return FilaMenu.groups([selectAction] + navigation, display + [sort], [emptyTrashAction()])
+        }
+        return FilaMenu.groups([selectAction] + creationActions(), navigation, display, [importMenu()], [sort])
     }
 
     /// The layout the list is in now, named and pictured: "Show as List" while
@@ -161,175 +132,78 @@ extension FileBrowserViewController {
     /// other one and the row turns with it, so what it says is always the
     /// state rather than a promise about the next tap.
     private func layoutToggleAction() -> UIAction {
-        let isList = session.layout(for: directory) == .list
-        return UIAction(
-            title: isList ? String(localized: "Show as List") : String(localized: "Show as Grid"),
-            image: UIImage(systemName: isList ? "list.bullet" : "square.grid.2x2"),
-            attributes: Self.staysOpenWhileToggling,
-        ) { [weak self] _ in
+        FilaMenu.layoutToggle(session.layout(for: directory)) { [weak self] layout in
             guard let self else { return }
-            session.setLayout(isList ? .grid : .list, for: directory)
+            session.setLayout(layout, for: directory)
             viewPreferenceChanged(relayout: true)
-            refreshMoreMenu()
         }
     }
 
     /// The same shape for hidden files: one switch, wording first, mark on the
     /// state — it used to be Show/Hide inside a submenu called Hidden Files.
     private func hiddenFilesToggleAction() -> UIAction {
-        let shows = session.showsHidden
-        return UIAction(
+        UIAction(
             title: String(localized: "Show Hidden Files"),
             image: UIImage(systemName: "eye"),
-            attributes: Self.staysOpenWhileToggling,
-            state: shows ? .on : .off,
+            attributes: FilaMenu.staysOpenWhileToggling,
+            state: session.showsHidden ? .on : .off,
         ) { [weak self] _ in
-            guard let self else { return }
-            session.setShowsHidden(!shows)
-            viewPreferenceChanged(relayout: false)
-            refreshMoreMenu()
+            self?.toggleHiddenFiles()
         }
     }
 
-    /// A switch that closed the menu would make a person open it again to see
-    /// what it did. iOS 16 knows the attribute; before it, a tap still closes
-    /// the menu and the marks are read on the next opening.
-    private static var staysOpenWhileToggling: UIMenuElement.Attributes {
-        if #available(iOS 16.0, *) {
-            return [.keepsMenuPresented]
-        }
-        return []
-    }
-
-    /// This folder into or out of the favourites, worded for its state when
-    /// the menu is built.
-    ///
-    /// `keepsMenuOpen` is for the ellipsis, a bar button item: handing its item
-    /// a rebuilt menu repaints the presented menu where it stands, so the row
-    /// flips under the finger. The breadcrumb's current crumb is a `UIButton`,
-    /// and its menu is presented again when it is handed a new one — there the
-    /// row would blink closed and open, so that menu closes as it always has.
-    private func favoriteToggleAction(keepsMenuOpen: Bool = false) -> UIAction {
+    private func favoriteToggleAction() -> UIAction {
         let favorite = session.isFavorite(directory)
         return UIAction(
             title: favorite
                 ? String(localized: "Remove from Favorites")
                 : String(localized: "Add to Favorites"),
             image: UIImage(systemName: favorite ? "star.slash" : "star"),
-            attributes: keepsMenuOpen ? Self.staysOpenWhileToggling : [],
+            attributes: FilaMenu.staysOpenWhileToggling,
         ) { [weak self] _ in
             guard let self else { return }
             session.toggleFavorite(directory)
-            if keepsMenuOpen {
-                refreshMoreMenu()
-            }
+            refreshMoreMenu()
         }
     }
 
-    /// A tap on the current breadcrumb: this folder in or out of the
-    /// favourites, then the favourites to jump to. The toggle means the menu
-    /// is never empty, and it is what the star beside the crumb promises.
-    func makeCurrentCrumbMenu() -> UIMenu {
-        UIMenu(children: [
-            UIMenu(options: .displayInline, children: [
-                UIAction(title: String(localized: "Go to Path…")) { [weak self] _ in
-                    self?.promptGoToPath()
-                },
-                UIDeferredMenuElement.uncached { [weak self] completion in
-                    completion(self.map { [$0.favoriteToggleAction()] } ?? [])
-                },
-            ]),
-            UIMenu(options: .displayInline, children: [
-                FilaMenu.favoriteItems { [weak self] path in self?.open(directory: path) },
-            ]),
-        ])
-    }
-
-    /// A long press on the current breadcrumb: the rows of Go › Places,
-    /// built when the menu opens so the capabilities are current.
-    /// No title: the menu is the places, and a heading over them says nothing
-    /// the rows do not.
-    func makeCurrentCrumbPlacesMenu() -> UIMenu {
-        UIMenu(children: [
-            UIDeferredMenuElement.uncached { [weak self] completion in
-                completion(FilaMenu.placeActions(
-                    open: { [weak self] path in self?.open(directory: path) },
-                    openLocation: { [weak self] location in self?.openLocation(location) },
-                ))
-            },
-        ])
-    }
-
-    private func goMenuElements() -> [UIMenuElement] {
-        FilaMenu.destinations { [weak self] in
-            self?.promptGoToPath()
-        } open: { [weak self] path in
-            self?.open(directory: path)
-        } openLocation: { [weak self] location in
-            self?.openLocation(location)
+    private func sortMenu() -> UIMenu {
+        let foldersFirst = isTrash ? nil : FilaMenu.foldersFirstAction(attributes: FilaMenu.staysOpenWhileToggling) { [weak self] in
+            guard let self else { return }
+            updateVisibleSortMenu(sortMenu())
+        }
+        return FilaMenu.fileSort(key: session.sortKey, ascending: session.sortAscending, foldersFirst: foldersFirst) { [weak self] key, ascending in
+            guard let self else { return }
+            session.setSort(key: key, ascending: ascending)
+            viewPreferenceChanged(relayout: false)
         }
     }
 
-    /// A catalogue or a share replaces the tab's page, as its sidebar row does.
-    private func openLocation(_ location: BackendLocation) {
-        guard let screen = SidebarLocation.screen(for: location) else { return }
-        shell?.replace(screen)
-    }
-
-    func sortMenuElements() -> [UIMenuElement] {
-        let titles: [FileSortKey: String] = [
-            .name: String(localized: "Name"),
-            .date: String(localized: "Date"),
-            .size: String(localized: "Size"),
-            .kind: String(localized: "Kind"),
-        ]
-        let keys = FileSortKey.allCases.map { key in
+    private func creationActions() -> [UIAction] {
+        [
             UIAction(
-                title: titles[key] ?? key.rawValue,
-                state: session.sortKey == key ? .on : .off,
-            ) { [weak self] _ in
-                guard let self else { return }
-                session.setSort(key: key, ascending: session.sortAscending)
-                viewPreferenceChanged(relayout: false)
-            }
-        }
-        let directions = [true, false].map { ascending in
-            UIAction(
-                title: ascending ? String(localized: "Ascending") : String(localized: "Descending"),
-                state: session.sortAscending == ascending ? .on : .off,
-            ) { [weak self] _ in
-                guard let self else { return }
-                session.setSort(key: session.sortKey, ascending: ascending)
-                viewPreferenceChanged(relayout: false)
-            }
-        }
-        return [
-            UIMenu(options: [.displayInline, .singleSelection], children: keys),
-            UIMenu(options: [.displayInline, .singleSelection], children: directions),
-        ]
-    }
-
-    func newMenu() -> UIMenu {
-        UIMenu(title: String(localized: "New"), image: UIImage(systemName: "plus"), children: FilaMenu.groups([
-            UIAction(
-                title: String(localized: "Folder"),
+                title: String(localized: "New Folder"),
                 image: UIImage(systemName: "folder.badge.plus"),
             ) { [weak self] _ in
                 self?.promptCreate(.directory)
             },
             UIAction(
-                title: String(localized: "Text File"),
+                title: String(localized: "New Text File"),
                 image: UIImage(systemName: "doc.badge.plus"),
             ) { [weak self] _ in
                 self?.promptCreate(.emptyFile)
             },
             UIAction(
-                title: String(localized: "Symbolic Link"),
+                title: String(localized: "New Symbolic Link"),
                 image: UIImage(systemName: "arrowshape.turn.up.right"),
             ) { [weak self] _ in
                 self?.promptCreateLink()
             },
-        ], [
+        ]
+    }
+
+    private func importMenu() -> UIMenu {
+        UIMenu(title: String(localized: "Import"), image: UIImage(systemName: "square.and.arrow.down"), children: [
             UIAction(
                 title: String(localized: "Import Photos…"),
                 image: UIImage(systemName: "photo.on.rectangle"),
@@ -348,7 +222,7 @@ extension FileBrowserViewController {
             ) { [weak self] _ in
                 self?.promptDownload()
             },
-        ]))
+        ])
     }
 
     // MARK: - Operations
@@ -374,7 +248,7 @@ extension FileBrowserViewController {
 
     func presentSearch() {
         recordDirectoryUse()
-        navigationController?.pushViewController(SearchViewController(root: directory, scope: .folder), animated: true)
+        navigationController?.pushViewController(SearchViewController(root: directory), animated: true)
     }
 
     // MARK: - Prompts
@@ -457,27 +331,6 @@ extension FileBrowserViewController {
         }
     }
 
-    /// A long press on the navigation bar's title. The title is the app's own —
-    /// `navigationItem.title`, not a view of ours — so the gesture goes on the
-    /// bar and only answers between the leading and trailing controls, which is
-    /// where the title is. Nothing else on the bar is touched by it.
-    @objc private func handleTitleLongPress(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began, navigationController?.topViewController === self,
-              let bar = gesture.view else { return }
-        let point = gesture.location(in: bar)
-        let titleZone = (bar.bounds.width / 4) ..< (bar.bounds.width * 3 / 4)
-        guard titleZone.contains(point.x), !(bar.hitTest(point, with: nil) is UIControl) else { return }
-        promptGoToPath()
-    }
-
-    /// Called once a page has a bar to hang it on.
-    func installTitleLongPress() {
-        guard titleLongPress == nil, let bar = navigationController?.navigationBar else { return }
-        let press = UILongPressGestureRecognizer(target: self, action: #selector(handleTitleLongPress(_:)))
-        bar.addGestureRecognizer(press)
-        titleLongPress = press
-    }
-
     func promptGoToPath() {
         promptForPath(initial: directory) { [weak self] path in
             self?.open(directory: path)
@@ -499,7 +352,7 @@ extension FileBrowserViewController {
             text: initial,
             doneButtonText: confirm,
             onConfirm: handler,
-        ).typingLiterally()
+        ).typingLiterally().withFilledAlertButtons()
         present(alert, animated: true)
     }
 

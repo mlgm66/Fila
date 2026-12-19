@@ -22,6 +22,7 @@ public final class FileJob: @unchecked Sendable {
     private let operations: FileOperations
     private let cancellation = NSLock()
     private var cancelled = false
+    private var committing = false
     /// The archive helper running this job, while one is. Guarded by
     /// `cancellation`, and cleared before the pid is reaped so a late kill
     /// cannot land on whatever process inherits the number.
@@ -43,6 +44,10 @@ public final class FileJob: @unchecked Sendable {
         // pid is reaped, so it reaches the helper or its zombie and never a
         // process that inherited the number.
         cancellation.lock()
+        guard !committing else {
+            cancellation.unlock()
+            return
+        }
         cancelled = true
         let pid = helper
         if pid > 0 {
@@ -86,6 +91,23 @@ public final class FileJob: @unchecked Sendable {
         return cancelled
     }
 
+    var isCommitting: Bool {
+        cancellation.lock()
+        defer { cancellation.unlock() }
+        return committing
+    }
+
+    private func beginFolderCommit(_ path: String, tally: JobTally) throws {
+        cancellation.lock()
+        guard !cancelled else {
+            cancellation.unlock()
+            throw FilaFailure(code: .cancelled, path: path)
+        }
+        committing = true
+        cancellation.unlock()
+        tally.flush()
+    }
+
     /// Runs to completion on the calling thread and reports how it ended.
     /// `report` is called from the libSystem callbacks, on that same thread.
     ///
@@ -103,12 +125,22 @@ public final class FileJob: @unchecked Sendable {
     ) -> FilaFailure {
         let tally = JobTally(job: self, report: report)
         do {
+            if let conflict = request.folderConflict {
+                let outcome = try resolveFolderConflict(conflict, tally: tally)
+                tally.flush()
+                return outcome
+            }
+            if request.keepBoth {
+                let published = try publishKeepingBoth(tally: tally)
+                tally.flush()
+                return FilaFailure(code: .success, path: published)
+            }
             if request.kind.isArchive {
                 return try archive(report: report, note: note)
             }
-            try perform(tally: tally, matches: matches)
+            let published = try perform(tally: tally, matches: matches)
             tally.flush()
-            return FilaFailure(code: .success)
+            return FilaFailure(code: .success, path: published)
         } catch let failure as FilaFailure {
             // Cancellation points report cancellation themselves. A real
             // failure cleaning a temporary must remain visible even then.
@@ -147,7 +179,7 @@ public final class FileJob: @unchecked Sendable {
         )
     }
 
-    private func perform(tally: JobTally, matches: @escaping (SearchBatch) -> Void) throws {
+    private func perform(tally: JobTally, matches: @escaping (SearchBatch) -> Void) throws -> String? {
         // Settle every path — both ends of every item — before touching any of
         // them. A job that copies over two files and then refuses the third has
         // already done the damage the guard exists to prevent, and the refusal
@@ -172,7 +204,8 @@ public final class FileJob: @unchecked Sendable {
         // Nothing below applies to a search: it has no destination to settle
         // and nothing at either end to overwrite.
         if request.kind == .search {
-            return try search(sources, tally: tally, deliver: matches)
+            try search(sources, tally: tally, deliver: matches)
+            return nil
         }
 
         // One selected tree must not consume another selected source. Reject
@@ -207,6 +240,9 @@ public final class FileJob: @unchecked Sendable {
             }
         } else if request.kind != .delete {
             let directory = try destinationDirectory()
+            for source in sources {
+                try checkContainer(directory, outside: source)
+            }
             targets = try sources.map { try target(in: directory, for: $0) }
             guard Set(targets).count == targets.count else {
                 throw FilaFailure(
@@ -236,6 +272,7 @@ public final class FileJob: @unchecked Sendable {
             case .search, .compress, .extract: break // Returned above.
             }
         }
+        return sources.count == 1 && (request.kind == .copy || request.kind == .move) ? targets.first : nil
     }
 
     /// Walks every root, streaming matches out as batches.
@@ -273,16 +310,59 @@ public final class FileJob: @unchecked Sendable {
         return directory
     }
 
-    /// Where `source` lands, having settled what happens to anything already
-    /// there.
-    private func target(in directory: String, for source: String) throws -> String {
-        // A destination inside its own source copies the tree into itself and
-        // keeps going until the path runs out — filling the volume on the way.
-        // `renameat` catches it with EINVAL; copyfile does not.
+    private func publishKeepingBoth(tally: JobTally) throws -> String {
+        guard request.sources.count == 1, !request.overwrite,
+              request.kind == .copy || request.kind == .move else {
+            throw FilaFailure(code: .invalidRequest, systemError: EINVAL)
+        }
+        let source = try request.kind == .move
+            ? operations.resolveForDestruction(request.sources[0], overrideGuard: request.overrideGuard)
+            : FilaPath.canonical(request.sources[0])
+        let directory = try destinationDirectory()
+        try checkContainer(directory, outside: source)
+        var metadata = stat()
+        try filaCheck(source) { lstat(source, &metadata) }
+        if isCancelled { throw FilaFailure(code: .cancelled, path: source) }
+        if request.kind == .move, FilaPath.directory(of: source) == directory { return source }
+
+        let name = FilaPath.name(of: source)
+        let isDirectory = metadata.st_mode & S_IFMT == S_IFDIR
+        let extensionName = isDirectory ? "" : (name as NSString).pathExtension
+        let suffix = extensionName.isEmpty ? "" : "." + extensionName
+        let stem = suffix.isEmpty ? name : (name as NSString).deletingPathExtension
+        tally.beginItem(source)
+        for index in 1 ... 999 {
+            if isCancelled { throw FilaFailure(code: .cancelled, path: source) }
+            let number = "(\(index))"
+            let limit = Int(NAME_MAX) - number.utf8.count - suffix.utf8.count
+            guard limit > 0 else { throw FilaFailure(errno: ENAMETOOLONG, path: source) }
+            var prefix = stem[...]
+            while prefix.utf8.count > limit { prefix.removeLast() }
+            let target = try operations.resolveForWrite(FilaPath.join(directory, String(prefix) + number + suffix))
+            guard FilaPath.directory(of: target) == directory else { throw FilaFailure(errno: ELOOP, path: directory) }
+            if filaExists(target) { continue }
+            do {
+                switch request.kind {
+                case .move: try move(source, to: target, overwrite: false, tally: tally)
+                default: try copy(source, to: target, overwrite: false, tally: tally)
+                }
+                return target
+            } catch let failure as FilaFailure where failure.systemError == EEXIST && failure.path == target {
+                continue
+            }
+        }
+        throw FilaFailure(errno: EEXIST, path: directory)
+    }
+
+    private func checkContainer(_ directory: String, outside source: String) throws {
         guard source != directory, !FilaGuard.isAncestor(source, of: directory) else {
             throw FilaFailure(code: .invalidRequest, systemError: EINVAL, path: directory, reason: .insideSource)
         }
+    }
 
+    /// Where `source` lands, having settled what happens to anything already
+    /// there.
+    private func target(in directory: String, for source: String) throws -> String {
         let target = try operations.resolveForWrite(FilaPath.join(directory, FilaPath.name(of: source)))
         var sourceMetadata = stat()
         try filaCheck(source) { lstat(source, &sourceMetadata) }
@@ -310,7 +390,7 @@ public final class FileJob: @unchecked Sendable {
             throw FilaFailure(code: .invalidRequest, systemError: EINVAL, path: target, reason: .differentItemKinds)
         }
         guard request.overwrite else {
-            throw FilaFailure(code: .operationFailed, systemError: EEXIST, path: target)
+            throw FilaFailure(code: .operationFailed, systemError: EEXIST, path: target, reason: .destinationExists)
         }
         if targetMetadata.st_mode & S_IFMT == S_IFDIR {
             guard let entries = opendir(target) else { throw FilaFailure(errno: Darwin.errno, path: target) }
@@ -327,13 +407,209 @@ public final class FileJob: @unchecked Sendable {
         return target
     }
 
+    private func resolveFolderConflict(_ choice: JobRequest.FolderConflict, tally: JobTally) throws -> FilaFailure {
+        guard request.sources.count == 1, !request.overwrite, !request.keepBoth,
+              request.kind == .copy || request.kind == .move else {
+            throw FilaFailure(errno: EINVAL)
+        }
+        let moving = request.kind == .move
+        let source = try moving
+            ? operations.resolveForDestruction(request.sources[0], overrideGuard: request.overrideGuard)
+            : FilaPath.canonical(request.sources[0])
+        let directory = try destinationDirectory()
+        try checkContainer(directory, outside: source)
+        let target = try operations.resolveForDestruction(
+            FilaPath.join(directory, FilaPath.name(of: source)), overrideGuard: request.overrideGuard,
+        )
+        try checkContainer(source, outside: target)
+        let sourceStatus = try folderStatus(source)
+        let targetStatus = try folderStatus(target)
+        guard sourceStatus.st_dev != targetStatus.st_dev || sourceStatus.st_ino != targetStatus.st_ino else {
+            throw FilaFailure(code: .invalidRequest, systemError: EINVAL, path: target, reason: .sameItem)
+        }
+        let original = FileVersion(sourceStatus)
+        let expected = FileVersion(targetStatus)
+        tally.beginItem(source)
+        switch choice {
+        case .merge:
+            var changed = false
+            let roots = (source: original, target: expected)
+            try mergeFolder(source, into: target, expecting: roots, moving: moving,
+                            validating: true, tally: tally, changed: &changed)
+            do {
+                try mergeFolder(source, into: target, expecting: roots, moving: moving,
+                                validating: false, tally: tally, changed: &changed)
+            } catch var failure as FilaFailure where changed {
+                failure.code = .operationFailed
+                failure.reason = .partialTransfer
+                throw failure
+            }
+            return FilaFailure(code: .success, path: target)
+        case .replace:
+            if moving, sourceStatus.st_dev == targetStatus.st_dev {
+                let backup = try exchangeMovedFolder(source, with: target, original: original, expected: expected, tally: tally)
+                return FilaFailure(code: .success, path: target, recoveryPaths: [backup])
+            }
+            let (_, backup) = try copy(source, to: target, overwrite: false, replacingFolder: expected, tally: tally) { _ in
+                if FileVersion(try self.folderStatus(source)) != original {
+                    throw FilaFailure(errno: ESTALE, path: source)
+                }
+            }
+            var recoveries = backup.map { [$0] } ?? []
+            if moving {
+                do {
+                    let sourceBackup = try filaWithDirectory(FilaPath.directory(of: source)) { parent in
+                        try requireVersion(source, in: parent, version: original)
+                        return try parkFolder(source, in: parent, beside: source, in: parent)
+                    }
+                    recoveries.append(sourceBackup)
+                } catch var failure as FilaFailure {
+                    failure.reason = .partialTransfer
+                    failure.recoveryPaths = recoveries
+                    throw failure
+                }
+            }
+            return FilaFailure(code: .success, path: target, recoveryPaths: recoveries)
+        }
+    }
+
+    private func folderStatus(_ path: String) throws -> stat {
+        let descriptor = try filaOpenDirectory(path)
+        defer { close(descriptor) }
+        return try folderStatus(path, descriptor: descriptor)
+    }
+
+    private func folderStatus(_ path: String, descriptor: Int32) throws -> stat {
+        var status = stat()
+        try filaCheck(path) { fstat(descriptor, &status) }
+        guard FileKind(modeBits: status.st_mode) == .directory else { throw FilaFailure(errno: ENOTDIR, path: path) }
+        return status
+    }
+
+    private func mergeFolder(
+        _ source: String, into target: String, expecting versions: (source: FileVersion, target: FileVersion),
+        moving: Bool, validating: Bool, tally: JobTally, changed: inout Bool,
+    ) throws {
+        let from = try filaOpenDirectory(source)
+        guard let entries = fdopendir(from) else {
+            let code = errno
+            close(from)
+            throw FilaFailure(errno: code, path: source)
+        }
+        defer { closedir(entries) }
+        let into = try filaOpenDirectory(target)
+        defer { close(into) }
+        let openedSource = try folderStatus(source, descriptor: from)
+        let openedTarget = try folderStatus(target, descriptor: into)
+        guard FileVersion(openedSource) == versions.source else { throw FilaFailure(errno: ESTALE, path: source) }
+        guard FileVersion(openedTarget) == versions.target else { throw FilaFailure(errno: ESTALE, path: target) }
+        while true {
+            if isCancelled { throw FilaFailure(code: .cancelled, path: source) }
+            errno = 0
+            guard let entry = readdir(entries) else {
+                guard errno == 0 else { throw FilaFailure(errno: errno, path: source) }
+                break
+            }
+            let name = filaText(entry.pointee.d_name)
+            guard name != ".", name != ".." else { continue }
+            let child = FilaPath.join(source, name)
+            let destination = FilaPath.join(target, name)
+            var original = stat()
+            var incoming = stat()
+            try filaCheck(child) { fstatat(from, name, &incoming, AT_SYMLINK_NOFOLLOW) }
+            let occupied = fstatat(into, name, &original, AT_SYMLINK_NOFOLLOW) == 0
+            if !occupied, errno != ENOENT { throw FilaFailure(errno: errno, path: destination) }
+            if occupied {
+                let incomingFolder = FileKind(modeBits: incoming.st_mode) == .directory
+                let originalFolder = FileKind(modeBits: original.st_mode) == .directory
+                guard incomingFolder == originalFolder else {
+                    if !validating { throw FilaFailure(errno: ESTALE, path: destination) }
+                    throw FilaFailure(code: .invalidRequest, systemError: EINVAL, path: destination, reason: .differentItemKinds)
+                }
+                _ = try operations.resolveForDestruction(destination, overrideGuard: request.overrideGuard)
+                if incoming.st_dev == original.st_dev, incoming.st_ino == original.st_ino {
+                    guard !incomingFolder else {
+                        throw FilaFailure(code: .invalidRequest, systemError: EINVAL, path: destination, reason: .sameItem)
+                    }
+                    if moving {
+                        _ = try operations.resolveForDestruction(child, overrideGuard: request.overrideGuard)
+                        if !validating {
+                            try unlinkMergedHardLink(
+                                name, source: (child, from), target: (destination, into), expected: incoming,
+                            )
+                            changed = true
+                            tally.finishedItem()
+                        }
+                    }
+                    continue
+                }
+                if incomingFolder {
+                    let children = (source: FileVersion(incoming), target: FileVersion(original))
+                    try mergeFolder(child, into: destination, expecting: children, moving: moving,
+                                    validating: validating, tally: tally, changed: &changed)
+                    continue
+                }
+            } else {
+                _ = try operations.resolveForWrite(destination)
+            }
+            if moving {
+                _ = try operations.resolveForDestruction(child, overrideGuard: request.overrideGuard)
+            }
+            if validating { continue }
+            tally.beginItem(child)
+            if isCancelled { throw FilaFailure(code: .cancelled, path: child) }
+            try requireCurrentDirectory(source, opened: openedSource)
+            try requireCurrentDirectory(target, opened: openedTarget)
+            try requireVersion(child, in: from, version: FileVersion(incoming))
+            if occupied { try requireVersion(destination, in: into, version: FileVersion(original)) }
+            if moving { try move(child, to: destination, overwrite: occupied, tally: tally) }
+            else { try copy(child, to: destination, overwrite: occupied, tally: tally) }
+            changed = true
+        }
+        if moving, !validating {
+            try filaWithDirectory(FilaPath.directory(of: source)) { parent in
+                var current = stat()
+                let name = FilaPath.name(of: source)
+                try filaCheck(source) { fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) }
+                guard openedSource.st_dev == current.st_dev, openedSource.st_ino == current.st_ino else {
+                    throw FilaFailure(errno: ESTALE, path: source)
+                }
+                try filaCheck(source) { unlinkat(parent, name, AT_REMOVEDIR) }
+            }
+            changed = true
+        }
+    }
+
+    private func requireCurrentDirectory(_ path: String, opened: stat) throws {
+        let current = try folderStatus(path)
+        guard opened.st_dev == current.st_dev, opened.st_ino == current.st_ino else {
+            throw FilaFailure(errno: ESTALE, path: path)
+        }
+    }
+
+    private func unlinkMergedHardLink(
+        _ name: String, source: (path: String, parent: Int32), target: (path: String, parent: Int32),
+        expected: stat,
+    ) throws {
+        for (path, parent) in [source, target] {
+            var current = stat()
+            try filaCheck(path) { fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) }
+            guard current.st_dev == expected.st_dev, current.st_ino == expected.st_ino, current.st_nlink > 1 else {
+                throw FilaFailure(errno: ESTALE, path: path)
+            }
+        }
+        try filaCheck(source.path) { unlinkat(source.parent, name, 0) }
+    }
+
+    @discardableResult
     private func copy(
         _ source: String,
         to target: String,
         overwrite: Bool,
+        replacingFolder expected: FileVersion? = nil,
         tally: JobTally,
         prepare: (String) throws -> Void = { _ in },
-    ) throws {
+    ) throws -> (source: FileVersion, backup: String?) {
         // Publish only a complete copy. Cancellation or a failed read leaves
         // the previous destination intact, including when overwrite was approved.
         let (directory, targetName) = filaSplit(target)
@@ -346,6 +622,19 @@ public final class FileJob: @unchecked Sendable {
         // the item the guard saw and on nothing else.
         let into = try filaOpenDirectory(directory)
         defer { close(into) }
+        let opened = try folderStatus(directory, descriptor: into)
+        var prior: FileVersion?
+        if overwrite {
+            var status = stat()
+            if fstatat(into, targetName, &status, AT_SYMLINK_NOFOLLOW) == 0 {
+                prior = FileVersion(status)
+            } else if errno != ENOENT {
+                throw FilaFailure(errno: errno, path: target)
+            }
+        }
+        var didExchange = false
+        var backup: String?
+        var stagedFolder: FileVersion?
         do {
             // A file or a link is cloned whole: instant on APFS, no space. A
             // plain clone drops the source's ACLs, so CLONE_ACL asks for them;
@@ -365,10 +654,11 @@ public final class FileJob: @unchecked Sendable {
                     && clonefileat(AT_FDCWD, source, into, temporaryName, UInt32(CLONE_NOFOLLOW)) == 0
             }
             var sourceMetadata = stat()
-            let sourceKnown = lstat(source, &sourceMetadata) == 0
-            let isFolder = sourceKnown && sourceMetadata.st_mode & S_IFMT == S_IFDIR
+            try filaCheck(source) { lstat(source, &sourceMetadata) }
+            let original = FileVersion(sourceMetadata)
+            let isFolder = sourceMetadata.st_mode & S_IFMT == S_IFDIR
             var cloned = !isFolder && cloneWhole()
-            if cloned, sourceKnown {
+            if cloned {
                 // clonefile(2) clears setuid and setgid on a file too.
                 try filaRestoreSetID(of: temporaryName, in: into, path: temporary, source: sourceMetadata)
             }
@@ -402,17 +692,28 @@ public final class FileJob: @unchecked Sendable {
             // rename until the new item has reached its final name.
             var metadata = stat()
             try filaCheck(temporary) { fstatat(into, temporaryName, &metadata, AT_SYMLINK_NOFOLLOW) }
+            if expected != nil { stagedFolder = FileVersion(metadata) }
             let immovable = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)
             if metadata.st_flags & immovable != 0 {
                 try operations.requireUnshared(metadata, path: temporary)
                 try filaSetFlags(metadata.st_flags & ~immovable, of: temporaryName, in: into, path: temporary)
             }
             try prepare(temporary)
+            try requireCurrentDirectory(directory, opened: opened)
+            try requireSource(source, version: original)
+            if let prior { try requireVersion(target, in: into, version: prior) }
             if isCancelled {
                 throw FilaFailure(code: .cancelled, path: source)
             }
-            try filaCheck(target) {
-                renameatx_np(into, temporaryName, into, targetName, overwrite ? 0 : UInt32(RENAME_EXCL))
+            if let expected {
+                try beginFolderCommit(source, tally: tally)
+                try exchangeFolders(temporary, in: into, with: target, in: into, expected: expected,
+                                    incomingVersion: stagedFolder, exchanged: &didExchange)
+                backup = (try? parkFolder(temporary, in: into, beside: target, in: into)) ?? temporary
+            } else {
+                try filaCheck(target) {
+                    renameatx_np(into, temporaryName, into, targetName, prior == nil ? UInt32(RENAME_EXCL) : 0)
+                }
             }
             if metadata.st_flags & immovable != 0 {
                 try filaSetFlags(metadata.st_flags, of: targetName, in: into, path: target)
@@ -420,7 +721,22 @@ public final class FileJob: @unchecked Sendable {
             if cloned {
                 tally.finishedItem()
             }
+            return (original, backup)
         } catch var failure as FilaFailure {
+            if didExchange {
+                failure.reason = .partialTransfer
+                failure.recoveryPaths = [backup ?? temporary]
+                throw failure
+            }
+            if let stagedFolder {
+                var current = stat()
+                let found = fstatat(into, temporaryName, &current, AT_SYMLINK_NOFOLLOW) == 0
+                let known = found ? stagedFolder.matchesAfterRename(current, kind: .directory) : errno == ENOENT
+                guard known else {
+                    failure.recoveryPaths = [temporary]
+                    throw failure
+                }
+            }
             try operations.discardTemporary(temporary)
             // The temporary is this job's own hidden name; the user chose the
             // target, and a failure about the destination names that.
@@ -429,9 +745,97 @@ public final class FileJob: @unchecked Sendable {
             }
             throw failure
         } catch {
-            try operations.discardTemporary(temporary)
+            if !didExchange { try operations.discardTemporary(temporary) }
             throw error
         }
+    }
+
+    private func exchangeMovedFolder(
+        _ source: String, with target: String, original: FileVersion, expected: FileVersion, tally: JobTally,
+    ) throws -> String {
+        let from = try filaOpenDirectory(FilaPath.directory(of: source))
+        defer { close(from) }
+        let into = try filaOpenDirectory(FilaPath.directory(of: target))
+        defer { close(into) }
+        try beginFolderCommit(source, tally: tally)
+        try requireVersion(source, in: from, version: original)
+        try requireVersion(target, in: into, version: expected)
+        let backup = try parkFolder(source, in: from, beside: target, in: into)
+        var exchanged = false
+        do {
+            try exchangeFolders(backup, in: into, with: target, in: into, expected: expected,
+                                incomingVersion: original, exchanged: &exchanged)
+        } catch var failure as FilaFailure {
+            var staged = stat()
+            let stagedName = FilaPath.name(of: backup)
+            if !exchanged,
+               fstatat(into, stagedName, &staged, AT_SYMLINK_NOFOLLOW) == 0,
+               original.matchesAfterRename(staged, kind: .directory),
+               renameatx_np(into, stagedName, from, FilaPath.name(of: source), UInt32(RENAME_EXCL)) == 0 {
+                throw failure
+            }
+            failure.reason = .partialTransfer
+            failure.recoveryPaths = [backup]
+            throw failure
+        }
+        tally.finishedItem()
+        return backup
+    }
+
+    private func requireSource(_ path: String, version: FileVersion) throws {
+        try filaWithDirectory(FilaPath.directory(of: path)) { parent in
+            try requireVersion(path, in: parent, version: version)
+        }
+    }
+
+    private func requireVersion(_ path: String, in parent: Int32, version: FileVersion) throws {
+        var status = stat()
+        try filaCheck(path) { fstatat(parent, FilaPath.name(of: path), &status, AT_SYMLINK_NOFOLLOW) }
+        guard FileVersion(status) == version else { throw FilaFailure(errno: ESTALE, path: path) }
+    }
+
+    private func parkFolder(_ source: String, in from: Int32, beside target: String, in into: Int32) throws -> String {
+        let (directory, targetName) = filaSplit(target)
+        let sourceName = FilaPath.name(of: source)
+        for index in 1 ... 1000 {
+            let backup = filaBackupName(targetName, index: index)
+            let path = try operations.resolveForWrite(FilaPath.join(directory, backup))
+            if renameatx_np(from, sourceName, into, backup, UInt32(RENAME_EXCL)) == 0 {
+                return path
+            }
+            if errno != EEXIST { throw FilaFailure(errno: errno, path: path) }
+        }
+        throw FilaFailure(errno: EEXIST, path: target)
+    }
+
+    private func exchangeFolders(
+        _ source: String, in from: Int32, with target: String, in into: Int32,
+        expected: FileVersion, incomingVersion: FileVersion? = nil, exchanged: inout Bool,
+    ) throws {
+        let sourceName = FilaPath.name(of: source)
+        let targetName = FilaPath.name(of: target)
+        var metadata = stat()
+        try filaCheck(source) { fstatat(from, sourceName, &metadata, AT_SYMLINK_NOFOLLOW) }
+        guard FileKind(modeBits: metadata.st_mode) == .directory else { throw FilaFailure(errno: ENOTDIR, path: source) }
+        if let incomingVersion, !incomingVersion.matchesAfterRename(metadata, kind: .directory) {
+            throw FilaFailure(errno: ESTALE, path: source)
+        }
+        let incoming = FileVersion(metadata)
+        guard fstatat(into, targetName, &metadata, AT_SYMLINK_NOFOLLOW) == 0, FileVersion(metadata) == expected else {
+            throw FilaFailure(errno: ESTALE, path: target)
+        }
+        let swap = UInt32(RENAME_SWAP)
+        try filaCheck(target) { renameatx_np(from, sourceName, into, targetName, swap) }
+        exchanged = true
+        let displacedMatches = fstatat(from, sourceName, &metadata, AT_SYMLINK_NOFOLLOW) == 0
+            && expected.matchesAfterRename(metadata, kind: .directory)
+        let installedMatches = fstatat(into, targetName, &metadata, AT_SYMLINK_NOFOLLOW) == 0
+            && incoming.matchesAfterRename(metadata, kind: .directory)
+        if displacedMatches && installedMatches { return }
+        if installedMatches, renameatx_np(from, sourceName, into, targetName, swap) == 0 {
+            exchanged = false
+        }
+        throw FilaFailure(errno: ESTALE, path: exchanged ? source : target)
     }
 
     private func move(_ source: String, to target: String, overwrite: Bool, tally: JobTally) throws {
@@ -444,9 +848,17 @@ public final class FileJob: @unchecked Sendable {
         }
         guard failure == EXDEV else { throw FilaFailure(errno: failure, path: target) }
         // Across volumes publish the complete copy before removing the source.
-        try copy(source, to: target, overwrite: overwrite, tally: tally)
-        if isCancelled {
-            throw FilaFailure(code: .cancelled, path: source)
+        let copied = try copy(source, to: target, overwrite: overwrite, tally: tally)
+        try removeCopiedSource(source, version: copied.source, tally: tally)
+    }
+
+    private func removeCopiedSource(_ source: String, version: FileVersion, tally: JobTally) throws {
+        if isCancelled { throw FilaFailure(code: .cancelled, path: source) }
+        do {
+            try requireSource(source, version: version)
+        } catch var failure as FilaFailure {
+            failure.reason = .partialTransfer
+            throw failure
         }
         try removeTree(source, tally: tally)
     }
@@ -597,19 +1009,17 @@ public final class FileJob: @unchecked Sendable {
                 continue
             }
             guard Darwin.errno == ENOENT else { throw FilaFailure(errno: Darwin.errno, path: candidate) }
+            let original: FileVersion
             do {
-                try copy(source, to: candidate, overwrite: false, tally: tally) { temporary in
+                original = try copy(source, to: candidate, overwrite: false, tally: tally) { temporary in
                     try self.recordOrigin(source, on: temporary, keepingExisting: false)
-                }
+                }.source
             } catch let error as FilaFailure where error.systemError == EEXIST {
                 continue
             }
             // If cancellation or removal fails, retain the complete, recorded
             // trash copy. Never roll it back after source removal has begun.
-            if isCancelled {
-                throw FilaFailure(code: .cancelled, path: source)
-            }
-            try removeTree(source, tally: tally)
+            try removeCopiedSource(source, version: original, tally: tally)
             return
         }
         throw FilaFailure(code: .operationFailed, systemError: EEXIST, path: FilaPath.join(directory, name))

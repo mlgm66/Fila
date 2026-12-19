@@ -295,3 +295,28 @@ extension PropertyListValue {
         }
     }
 }
+
+enum PropertyListEntryKind: CaseIterable {
+    case string, number, boolean, array, dictionary
+
+    init?(value: PropertyListValue) {
+        switch value {
+        case .string: self = .string
+        case .integer, .real: self = .number
+        case .boolean: self = .boolean
+        case .array: self = .array
+        case .dictionary: self = .dictionary
+        default: return nil
+        }
+    }
+
+    var emptyValue: PropertyListValue {
+        switch self {
+        case .string: .string("")
+        case .number: .integer(0)
+        case .boolean: .boolean(false)
+        case .array: .array([])
+        case .dictionary: .dictionary([])
+        }
+    }
+}

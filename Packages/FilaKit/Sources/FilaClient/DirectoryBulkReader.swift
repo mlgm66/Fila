@@ -191,7 +191,8 @@ public enum DirectoryBulkReader {
             bit(ATTR_CMN_OWNERID), bit(ATTR_CMN_GRPID), bit(ATTR_CMN_ACCESSMASK), bit(ATTR_CMN_FLAGS), bit(ATTR_CMN_FILEID),
         ])
         request.dirattr = group([
-            bit(ATTR_DIR_LINKCOUNT), bit(ATTR_DIR_MOUNTSTATUS), bit(ATTR_DIR_ALLOCSIZE), bit(ATTR_DIR_DATALENGTH),
+            bit(ATTR_DIR_LINKCOUNT), bit(ATTR_DIR_ENTRYCOUNT), bit(ATTR_DIR_MOUNTSTATUS),
+            bit(ATTR_DIR_ALLOCSIZE), bit(ATTR_DIR_DATALENGTH),
         ])
         request.fileattr = group([bit(ATTR_FILE_LINKCOUNT), bit(ATTR_FILE_ALLOCSIZE), bit(ATTR_FILE_DATALENGTH)])
         // `FSOPT_PACK_INVAL_ATTRS` puts every requested attribute in the
@@ -316,7 +317,7 @@ public enum DirectoryBulkReader {
         let isDirectory = kind == .directory
         let fixedByteCount = MemoryLayout<attrreference_t>.size + MemoryLayout<fsobj_type_t>.size
             + 3 * MemoryLayout<timespec>.size + 4 * MemoryLayout<UInt32>.size + MemoryLayout<UInt64>.size
-            + (isDirectory ? 2 * MemoryLayout<UInt32>.size + 2 * MemoryLayout<Int64>.size
+            + (isDirectory ? 3 * MemoryLayout<UInt32>.size + 2 * MemoryLayout<Int64>.size
                 : MemoryLayout<UInt32>.size + 2 * MemoryLayout<Int64>.size)
         guard namePosition + fixedByteCount <= end else { return .unreadable }
         let nameStart = namePosition + Int(reference.attr_dataoffset)
@@ -335,25 +336,29 @@ public enum DirectoryBulkReader {
         var created = nextTime(&field, valid: returned.has(common: ATTR_CMN_CRTIME))
         var modified = nextTime(&field, valid: returned.has(common: ATTR_CMN_MODTIME))
         var accessed = nextTime(&field, valid: returned.has(common: ATTR_CMN_ACCTIME))
-        var owner = nextUInt32(&field, valid: returned.has(common: ATTR_CMN_OWNERID))
-        var group = nextUInt32(&field, valid: returned.has(common: ATTR_CMN_GRPID))
-        var access = nextUInt32(&field, valid: returned.has(common: ATTR_CMN_ACCESSMASK))
-        var flags = nextUInt32(&field, valid: returned.has(common: ATTR_CMN_FLAGS))
-        var inode = nextUInt64(&field, valid: returned.has(common: ATTR_CMN_FILEID))
+        var owner = next(&field, as: UInt32.self, valid: returned.has(common: ATTR_CMN_OWNERID))
+        var group = next(&field, as: UInt32.self, valid: returned.has(common: ATTR_CMN_GRPID))
+        var access = next(&field, as: UInt32.self, valid: returned.has(common: ATTR_CMN_ACCESSMASK))
+        var flags = next(&field, as: UInt32.self, valid: returned.has(common: ATTR_CMN_FLAGS))
+        var inode = next(&field, as: UInt64.self, valid: returned.has(common: ATTR_CMN_FILEID))
         var links: UInt32 = 0
         var allocated: Int64 = 0
         var size: Int64 = 0
         var isMountPoint = false
+        var directoryEntryCount: UInt32?
         if isDirectory {
-            links = nextUInt32(&field, valid: returned.has(directory: ATTR_DIR_LINKCOUNT))
-            let mountStatus = nextUInt32(&field, valid: returned.has(directory: ATTR_DIR_MOUNTSTATUS))
+            links = next(&field, as: UInt32.self, valid: returned.has(directory: ATTR_DIR_LINKCOUNT))
+            let hasEntryCount = returned.has(directory: ATTR_DIR_ENTRYCOUNT)
+            let count = next(&field, as: UInt32.self, valid: hasEntryCount)
+            directoryEntryCount = hasEntryCount ? count : nil
+            let mountStatus = next(&field, as: UInt32.self, valid: returned.has(directory: ATTR_DIR_MOUNTSTATUS))
             isMountPoint = mountStatus & UInt32(DIR_MNTSTATUS_MNTPOINT) != 0
-            allocated = nextInt64(&field, valid: returned.has(directory: ATTR_DIR_ALLOCSIZE))
-            size = nextInt64(&field, valid: returned.has(directory: ATTR_DIR_DATALENGTH))
+            allocated = next(&field, as: Int64.self, valid: returned.has(directory: ATTR_DIR_ALLOCSIZE))
+            size = next(&field, as: Int64.self, valid: returned.has(directory: ATTR_DIR_DATALENGTH))
         } else {
-            links = nextUInt32(&field, valid: returned.has(file: ATTR_FILE_LINKCOUNT))
-            allocated = nextInt64(&field, valid: returned.has(file: ATTR_FILE_ALLOCSIZE))
-            size = nextInt64(&field, valid: returned.has(file: ATTR_FILE_DATALENGTH))
+            links = next(&field, as: UInt32.self, valid: returned.has(file: ATTR_FILE_LINKCOUNT))
+            allocated = next(&field, as: Int64.self, valid: returned.has(file: ATTR_FILE_ALLOCSIZE))
+            size = next(&field, as: Int64.self, valid: returned.has(file: ATTR_FILE_DATALENGTH))
         }
         if isMountPoint {
             // The bulk read described the directory under the mount; what
@@ -372,6 +377,7 @@ public enum DirectoryBulkReader {
                 links = UInt32(mounted.st_nlink)
                 allocated = Int64(mounted.st_blocks) * 512
                 size = Int64(mounted.st_size)
+                directoryEntryCount = DirectoryEntryMetadata.count(at: descriptor, named: name)
             } else {
                 // The row then describes the covered directory — its inode,
                 // its dates — which is the answer to "why does this mount
@@ -405,6 +411,7 @@ public enum DirectoryBulkReader {
             linkCount: UInt64(links),
             inode: inode,
             link: link,
+            directoryEntryCount: directoryEntryCount,
         )
         return .entry(Entry(node: node, followRefused: followRefused))
     }
@@ -452,21 +459,9 @@ public enum DirectoryBulkReader {
         return valid ? Double(seconds) + Double(nanoseconds) / 1_000_000_000 : 0
     }
 
-    private static func nextUInt32(_ field: inout UnsafeMutableRawPointer, valid: Bool) -> UInt32 {
-        let value = field.loadUnaligned(as: UInt32.self)
-        field += MemoryLayout<UInt32>.size
-        return valid ? value : 0
-    }
-
-    private static func nextUInt64(_ field: inout UnsafeMutableRawPointer, valid: Bool) -> UInt64 {
-        let value = field.loadUnaligned(as: UInt64.self)
-        field += MemoryLayout<UInt64>.size
-        return valid ? value : 0
-    }
-
-    private static func nextInt64(_ field: inout UnsafeMutableRawPointer, valid: Bool) -> Int64 {
-        let value = field.loadUnaligned(as: Int64.self)
-        field += MemoryLayout<Int64>.size
+    private static func next<T: FixedWidthInteger>(_ field: inout UnsafeMutableRawPointer, as _: T.Type, valid: Bool) -> T {
+        let value = field.loadUnaligned(as: T.self)
+        field += MemoryLayout<T>.size
         return valid ? value : 0
     }
 }

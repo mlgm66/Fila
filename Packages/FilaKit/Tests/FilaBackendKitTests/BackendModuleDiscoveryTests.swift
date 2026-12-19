@@ -153,14 +153,29 @@ struct BackendModuleDiscoveryTests {
     }
 
     @Test
-    func `A module built from another version than the host is refused`() {
+    func `A different build is refused without exposing build numbers`() {
         let host = RecordingHost()
         let stale = BackendHostVersion(shortVersion: "1.2.3", buildVersion: "44")
         let registry = BackendModuleDiscovery.bootstrap(
             [candidate(version: stale)], hostVersion: hostVersion, host: host,
         )
         #expect(registry.modules.isEmpty)
-        #expect(host.failures.first?.contains("module version 1.2.3 (44) differs from host 1.2.3 (45)") == true)
+        #expect(host.failures == [
+            "backend failed to bootstrap: wiki.qaq.fila.fixture: module build differs from host for version 1.2.3",
+        ])
+    }
+
+    @Test
+    func `A different release is refused even when the build matches`() {
+        let host = RecordingHost()
+        let stale = BackendHostVersion(shortVersion: "1.2.2", buildVersion: hostVersion.buildVersion)
+        let registry = BackendModuleDiscovery.bootstrap(
+            [candidate(version: stale)], hostVersion: hostVersion, host: host,
+        )
+        #expect(registry.modules.isEmpty)
+        #expect(host.failures == [
+            "backend failed to bootstrap: wiki.qaq.fila.fixture: module version 1.2.2 differs from host 1.2.3",
+        ])
     }
 
     @Test

@@ -117,12 +117,7 @@ export function App() {
       setDialog(make((v) => (setDialog(null), resolve(v))));
     });
 
-  /// One mutation after another, then a refresh that keeps whatever survived.
-  const runBatch = async (
-    names: string[],
-    action: (index: number) => Promise<unknown>,
-    done: (index: number) => void
-  ) => {
+  const runExclusive = async (where: () => string, work: (markDone: () => void) => Promise<void>) => {
     if (busyRef.current) return;
     listID.current++;
     listAbort.current?.abort();
@@ -131,23 +126,31 @@ export function App() {
     let completed = 0;
     let failure: Error | null = null;
     try {
-      for (let i = 0; i < names.length; i++) {
-        setNotice({ text: t('batch', i + 1, names.length, names[i]), error: false });
-        await action(i);
-        completed++;
-        done(i);
-      }
+      await work(() => completed++);
     } catch (e) {
       failure = e as Error;
     } finally {
       setBusyState(false);
-      await navigate(pathRef.current, { preserve: true });
+      await navigate(where(), { preserve: true });
       setNotice({
         text: failure ? `${t('partial', completed)} ${failure.message}` : t('done', completed),
         error: !!failure
       });
     }
   };
+
+  const runBatch = (names: string[], action: (index: number) => Promise<unknown>, done: (index: number) => void) =>
+    runExclusive(
+      () => pathRef.current,
+      async (markDone) => {
+        for (let i = 0; i < names.length; i++) {
+          setNotice({ text: t('batch', i + 1, names.length, names[i]), error: false });
+          await action(i);
+          markDone();
+          done(i);
+        }
+      }
+    );
 
   const operate = async (key: 'rename' | 'copy' | 'move' | 'delete', targets: Item[]) => {
     if (busyRef.current || !targets.length || dialog) return;
@@ -220,49 +223,38 @@ export function App() {
   };
 
   const upload = async (files: File[]) => {
-    if (!files.length || busyRef.current || dialog) return;
+    if (!files.length || dialog) return;
     const where = pathRef.current;
-    listID.current++;
-    listAbort.current?.abort();
-    setBusyState(true);
-    let completed = 0;
-    let failure: Error | null = null;
-    try {
-      for (let i = 0; i < files.length; i++) {
-        let name: string | null = files[i].name;
-        while (name !== null) {
-          setNotice({ text: t('uploading', i + 1, files.length, name), error: false });
-          try {
-            await request(child(where, name), 'PUT', {
-              headers: { 'If-None-Match': '*', 'Content-Type': 'application/octet-stream' },
-              body: files[i],
-            });
-            completed++;
-            break;
-          } catch (e) {
-            if ((e as DavError).status !== 412) throw e;
-            const taken: string = name;
-            name = await ask<string | null>((resolve) => ({
-              kind: 'name',
-              title: t('uploadName'),
-              label: t('filename'),
-              value: taken,
-              message: t('exists'),
-              resolve
-            }));
+    await runExclusive(
+      () => where,
+      async (markDone) => {
+        for (let i = 0; i < files.length; i++) {
+          let name: string | null = files[i].name;
+          while (name !== null) {
+            setNotice({ text: t('uploading', i + 1, files.length, name), error: false });
+            try {
+              await request(child(where, name), 'PUT', {
+                headers: { 'If-None-Match': '*', 'Content-Type': 'application/octet-stream' },
+                body: files[i],
+              });
+              markDone();
+              break;
+            } catch (e) {
+              if ((e as DavError).status !== 412) throw e;
+              const taken: string = name;
+              name = await ask<string | null>((resolve) => ({
+                kind: 'name',
+                title: t('uploadName'),
+                label: t('filename'),
+                value: taken,
+                message: t('exists'),
+                resolve
+              }));
+            }
           }
         }
       }
-    } catch (e) {
-      failure = e as Error;
-    } finally {
-      setBusyState(false);
-      await navigate(where, { preserve: true });
-      setNotice({
-        text: failure ? `${t('partial', completed)} ${failure.message}` : t('done', completed),
-        error: !!failure
-      });
-    }
+    );
   };
 
   /// One browser download per selected file, spaced so the browser's

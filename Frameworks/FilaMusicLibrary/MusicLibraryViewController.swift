@@ -12,7 +12,7 @@ import UniformTypeIdentifiers
 /// until the library has confirmed them, so a half-applied change is
 /// never listed as done.
 final class MusicLibraryViewController: BackendListViewController<MusicLibraryTrack>,
-    TabContentDecorationSource, UISearchResultsUpdating, UICollectionViewDelegate
+    UISearchResultsUpdating, UICollectionViewDelegate
 {
     private let backend: MusicLibraryBackend
     /// The local backend the library folder lives in; nil without one, and
@@ -35,28 +35,8 @@ final class MusicLibraryViewController: BackendListViewController<MusicLibraryTr
         title = String(localized: "Music", bundle: bundle)
         trailingNavigationItems = [Self.actionsItem(menu: UIMenu(children: [
             UIDeferredMenuElement.uncached { [weak self] done in done(self?.menuElements() ?? []) },
-            settingsMenuElement,
         ]))]
     }
-
-    // MARK: - Decoration
-
-    /// The library as a crumb: its sidebar picture and its name. A song's
-    /// screen draws it first and pops back here from it.
-    var rootCrumb: PathBarView.Crumb {
-        PathBarView.Crumb(
-            title: title ?? String(localized: "Music", bundle: bundle),
-            target: backend.id.rawValue,
-            icon: BackendScreens.shell?.rootArtwork(for: backend.root),
-        )
-    }
-
-    func decorationCrumbs(for _: TabContentViewController) -> [PathBarView.Crumb] {
-        [rootCrumb]
-    }
-
-    /// One crumb, the screen itself: nothing before it to select.
-    func tabContent(_: TabContentViewController, didSelectDecorationCrumb _: PathBarView.Crumb) {}
 
     private func menuElements() -> [UIMenuElement] {
         [
@@ -205,7 +185,7 @@ final class MusicLibraryViewController: BackendListViewController<MusicLibraryTr
     }
 
     private func showDetails(of track: MusicLibraryTrack) {
-        let detail = MusicTrackViewController(track: track, root: rootCrumb) { [weak self] presenter in
+        let detail = MusicTrackViewController(track: track) { [weak self] presenter in
             self?.confirmDelete(track, from: presenter)
         }
         navigationController?.pushViewController(detail, animated: true)

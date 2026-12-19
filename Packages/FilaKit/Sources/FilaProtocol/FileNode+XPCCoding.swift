@@ -25,6 +25,7 @@
         static let inode = "i"
         static let linkTarget = "t"
         static let linkKind = "r"
+        static let directoryEntryCount = "dc"
     }
 
     private enum DetailKey {
@@ -45,6 +46,10 @@
         static let flags = "f"
         static let xattrName = "xn"
         static let xattrValue = "xv"
+        static let tagDevice = "td"
+        static let tagInode = "ti"
+        static let tagCreation = "tc"
+        static let tagBytes = "tb"
         static let recursive = "r"
     }
 
@@ -66,6 +71,9 @@
             xpc_dictionary_set_uint64(dictionary, NodeKey.flags, UInt64(systemFlags))
             xpc_dictionary_set_uint64(dictionary, NodeKey.links, linkCount)
             xpc_dictionary_set_uint64(dictionary, NodeKey.inode, inode)
+            if let directoryEntryCount {
+                xpc_dictionary_set_uint64(dictionary, NodeKey.directoryEntryCount, UInt64(directoryEntryCount))
+            }
             if let link {
                 xpc_dictionary_set_string(dictionary, NodeKey.linkTarget, link.target)
                 // A broken link has no resolved kind, and `.unknown` is a real
@@ -89,6 +97,9 @@
                 }
                 link = SymbolicLink(target: String(cString: target), resolvedKind: resolved)
             }
+            let directoryEntryCount = xpc_dictionary_get_value(dictionary, NodeKey.directoryEntryCount).flatMap { value in
+                xpc_get_type(value) == FilaXPC.typeUInt64 ? UInt32(exactly: xpc_uint64_get_value(value)) : nil
+            }
             self.init(
                 name: String(cString: name),
                 kind: FileKind(rawValue: xpc_dictionary_get_uint64(dictionary, NodeKey.kind)) ?? .unknown,
@@ -104,6 +115,7 @@
                 linkCount: xpc_dictionary_get_uint64(dictionary, NodeKey.links),
                 inode: xpc_dictionary_get_uint64(dictionary, NodeKey.inode),
                 link: link,
+                directoryEntryCount: directoryEntryCount,
             )
         }
     }
@@ -236,6 +248,16 @@
                     }
                 }
             }
+            if let tagExpectation {
+                xpc_dictionary_set_uint64(dictionary, ChangeKey.tagDevice, tagExpectation.device)
+                xpc_dictionary_set_uint64(dictionary, ChangeKey.tagInode, tagExpectation.inode)
+                xpc_dictionary_set_double(dictionary, ChangeKey.tagCreation, tagExpectation.creation)
+                if let data = tagExpectation.data {
+                    data.withUnsafeBytes {
+                        xpc_dictionary_set_data(dictionary, ChangeKey.tagBytes, $0.baseAddress, $0.count)
+                    }
+                }
+            }
             xpc_dictionary_set_bool(dictionary, ChangeKey.recursive, isRecursive)
             return dictionary
         }
@@ -270,6 +292,18 @@
                 )
             }
 
+            let tagExpectation: FileTagWriteExpectation?
+            if let inode = optionalUInt64(ChangeKey.tagInode) {
+                var length = 0
+                let bytes = xpc_dictionary_get_data(dictionary, ChangeKey.tagBytes, &length)
+                guard length <= FilaProtocol.maximumExtendedAttributeByteCount,
+                      let device = optionalUInt64(ChangeKey.tagDevice),
+                      let creation = optionalDouble(ChangeKey.tagCreation), creation.isFinite else { return nil }
+                tagExpectation = .init(device: device, inode: inode, creation: creation,
+                                       data: bytes.map { Data(bytes: $0, count: length) })
+            } else {
+                tagExpectation = nil
+            }
             self.init(
                 mode: optionalUInt64(ChangeKey.mode).map { mode_t(truncatingIfNeeded: $0) },
                 ownerID: optionalUInt64(ChangeKey.owner).map { uid_t(truncatingIfNeeded: $0) },
@@ -278,6 +312,7 @@
                 accessed: optionalDouble(ChangeKey.accessed),
                 systemFlags: optionalUInt64(ChangeKey.flags).map { UInt32(truncatingIfNeeded: $0) },
                 extendedAttribute: attribute,
+                tagExpectation: tagExpectation,
                 isRecursive: xpc_dictionary_get_bool(dictionary, ChangeKey.recursive),
             )
         }

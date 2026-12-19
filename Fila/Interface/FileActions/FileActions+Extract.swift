@@ -1,4 +1,5 @@
 import AlertController
+import FilaBackendUI
 import FilaFormats
 import FilaProtocol
 import UIKit
@@ -11,10 +12,10 @@ extension FileActions {
     /// Neither does a lone `.gz` or `.xz`: that is one compressed file — a man
     /// page, a changelog — usually in a system folder; only `.tar.gz` and its
     /// kind are archives.
-    static func extractsOnTap(_ name: String) -> Bool {
+    static func canExtractOnTap(_ name: String) -> Bool {
         let name = name.lowercased() as NSString
         switch name.pathExtension {
-        case "zip", "7z", "rar", "tar", "tgz", "txz", "tbz", "lha", "lzh", "cab": return true
+        case "zip", "7z", "rar", "tar", "tgz", "txz", "tbz", "tbz2", "lha", "lzh", "cab": return true
         case "gz", "xz", "bz2", "zst", "lz4", "lzma": return name.deletingPathExtension.hasSuffix(".tar")
         default: return false
         }
@@ -127,7 +128,7 @@ extension FileActions {
         ) { password in
             guard !password.isEmpty else { return }
             handler(password)
-        }
+        }.withFilledAlertButtons()
         Self.concealEntry(in: alert)
         presenter.present(alert, animated: true)
     }
@@ -172,7 +173,7 @@ extension FileActions {
             context.addAction(title: String.LocalizationValue("Extract"), attribute: .accent) {
                 context.dispose { extract() }
             }
-        }
+        }.withFilledAlertButtons()
         presenter.present(alert, animated: true)
     }
 

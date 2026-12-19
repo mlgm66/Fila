@@ -6,12 +6,8 @@ import SnapKit
 import Then
 import UIKit
 
-/// The one progress card, hosted by AlertViewController: a job in the
-/// operation centre, or the work a caller runs under `ProgressCard`. It stays
-/// until the work ends; its one button, Cancel, stops the work where it can
-/// stop and is disabled where it cannot. Whoever runs the work owns the result
-/// announcement; dismissing this card never announces it again.
-final class OperationCoverViewController: UIViewController {
+/// AlertController 承载任务进度；有任务记录时可以收起并找回。
+final class OperationCoverViewController: FilaCardContentViewController {
     /// What the card shows and how it stops the work. The card renders
     /// nothing else, so both kinds of work look and behave the same.
     struct Source {
@@ -26,12 +22,18 @@ final class OperationCoverViewController: UIViewController {
         let snapshot: @MainActor () -> Snapshot?
         let changes: AnyPublisher<Void, Never>
         let cancel: @MainActor () -> Void
+        var minimize: (@MainActor () -> Void)?
 
         /// A job's row in `center`.
         @MainActor
         static func operation(_ id: UUID, in center: OperationCenter) -> Source {
-            let running = { center.operations.first { $0.id == id && $0.isRunning } }
-            return Source(
+            let running: @MainActor () -> OperationCenter.Operation? = {
+                center.operations.first {
+                    guard $0.id == id, case .running = $0.state else { return false }
+                    return true
+                }
+            }
+            var source = Source(
                 snapshot: {
                     running().map { Snapshot(title: $0.title, subtitle: $0.subtitle, progress: $0.progress, isCancellable: $0.isCancellable) }
                 },
@@ -41,6 +43,8 @@ final class OperationCoverViewController: UIViewController {
                     center.cancel(operation)
                 },
             )
+            if running()?.kind.canReopen == true { source.minimize = { center.minimize(id) } }
+            return source
         }
     }
 
@@ -58,7 +62,7 @@ final class OperationCoverViewController: UIViewController {
     private let separator = UIView()
     private var separatorHeight: Constraint?
     private let countLabel = UILabel()
-    private let cancelButton = UIButton(type: .system)
+    private var cancelButton: UIButton!
 
     /// `shown` runs once the card is on its way onto the screen and `dismissed`
     /// once it is off again — neither runs at all where the job finished inside
@@ -68,11 +72,12 @@ final class OperationCoverViewController: UIViewController {
     static func present(
         _ source: Source,
         from presenter: UIViewController,
+        delayed: Bool = true,
         shown: @escaping () -> Void = {},
         dismissed: @escaping () -> Void = {},
     ) {
         Task { @MainActor [weak presenter] in
-            try? await Task.sleep(nanoseconds: UInt64(StatusView.revealDelay * 1_000_000_000))
+            if delayed { try? await Task.sleep(nanoseconds: UInt64(StatusView.revealDelay * 1_000_000_000)) }
             guard let presenter, presenter.viewIfLoaded?.window != nil,
                   presenter.presentedViewController == nil, !presenter.isBeingDismissed,
                   source.snapshot() != nil else { return }
@@ -117,9 +122,7 @@ final class OperationCoverViewController: UIViewController {
         super.viewDidDisappear(animated)
         observation = nil
         stopProgressAnimation()
-        // Here rather than in `close`, because the screen underneath can take
-        // this card down without asking. Off the row before it runs: whoever
-        // waits for the card to be gone is told once, whichever way it went.
+        // 无论谁关闭进度卡，等待关闭的调用方只收到一次通知。
         let dismissed = onDismiss
         onDismiss = nil
         dismissed?()
@@ -128,7 +131,7 @@ final class OperationCoverViewController: UIViewController {
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         if previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory {
-            cancelButton.setNeedsUpdateConfiguration()
+            cancelButton?.setNeedsUpdateConfiguration()
         }
         if previousTraitCollection?.displayScale != traitCollection.displayScale {
             separatorHeight?.update(offset: Self.hairline(in: traitCollection))
@@ -142,11 +145,6 @@ final class OperationCoverViewController: UIViewController {
     }
 
     private func build() {
-        view.backgroundColor = AlertControllerConfiguration.backgroundColor.withAlphaComponent(0.5)
-        let material = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
-        view.addSubview(material)
-        material.snp.makeConstraints { $0.edges.equalToSuperview() }
-
         let artwork = UIImageView(image: AlertControllerConfiguration.alertImage).then {
             $0.contentMode = .scaleAspectFill
             $0.layer.cornerRadius = 12
@@ -186,18 +184,25 @@ final class OperationCoverViewController: UIViewController {
         separator.backgroundColor = AlertControllerConfiguration.separatorColor
         separator.snp.makeConstraints { separatorHeight = $0.height.equalTo(Self.hairline(in: traitCollection)).constraint }
 
-        configure(cancelButton, title: String(localized: "Cancel"))
-        cancelButton.addAction(UIAction { [weak self] _ in
+        let actions = FilaCardButtons()
+        let cancelTitle = source.minimize == nil ? String(localized: "Cancel") : String(localized: "Cancel Task")
+        cancelButton = actions.add(cancelTitle, role: .cancel) { [weak self] in
             guard let self, source.snapshot()?.isCancellable == true else { return }
             // Before the card leaves, not after: work that ends during the
             // dismissal was still cancelled, and the callers wait for the
             // card to be gone before presenting anything.
             source.cancel()
             close()
-        }, for: .touchUpInside)
+        }
+        if let minimize = source.minimize {
+            actions.add(String(localized: "Minimize"), role: .normal) { [weak self] in
+                minimize()
+                self?.close()
+            }
+        }
 
         let stack = UIStackView(arrangedSubviews: [
-            artwork, titleLabel, subtitleLabel, separator, gauge, countLabel, cancelButton,
+            artwork, titleLabel, subtitleLabel, separator, gauge, countLabel, actions,
         ]).then {
             $0.axis = .vertical
             $0.alignment = .center
@@ -218,34 +223,6 @@ final class OperationCoverViewController: UIViewController {
         for child in stack.arrangedSubviews where child !== artwork {
             child.snp.makeConstraints { $0.width.equalTo(stack) }
         }
-    }
-
-    /// Match the library's accent action with an accessible UIKit button: the
-    /// library fills a card's only action, so the card's only button is filled.
-    /// The alert library owns the card's width, corner radius and presentation.
-    private func configure(_ button: UIButton, title: String) {
-        button.do {
-            $0.configuration = UIButton.Configuration.plain().with {
-                $0.title = title
-                $0.baseForegroundColor = AlertControllerConfiguration.accentForegroundColor
-                $0.background.backgroundColor = AlertControllerConfiguration.accentColor
-                $0.background.cornerRadius = 12
-                $0.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8)
-                $0.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-                    var outgoing = incoming
-                    outgoing.font = UIFontMetrics(forTextStyle: .body)
-                        .scaledFont(for: .systemFont(ofSize: 17, weight: .semibold))
-                    return outgoing
-                }
-            }
-            // A fill does not dim with its title; work that cannot stop
-            // part-way must not look pressable.
-            $0.configurationUpdateHandler = { $0.alpha = $0.isEnabled ? 1 : 0.4 }
-            $0.titleLabel?.numberOfLines = 0
-            $0.titleLabel?.adjustsFontForContentSizeCategory = true
-            $0.setContentCompressionResistancePriority(.required, for: .vertical)
-        }
-        button.snp.makeConstraints { $0.height.greaterThanOrEqualTo(FilaUI.minimumTapTarget) }
     }
 
     private func update() {

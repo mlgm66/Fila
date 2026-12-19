@@ -78,23 +78,37 @@ public struct DirectoryPage: Sendable {
     }
 }
 
-public struct JobUpdate: Sendable {
-    public let identifier: UInt64
-    public let event: JobEvent
+public struct SearchUpdate: Sendable {
+    public let identifier: LocalJobID
+    public let batch: SearchBatch
 
-    public init(identifier: UInt64, event: JobEvent) {
+    public init(identifier: LocalJobID, batch: SearchBatch) {
         self.identifier = identifier
-        self.event = event
+        self.batch = batch
     }
 }
 
-public struct SearchUpdate: Sendable {
-    public let identifier: UInt64
-    public let batch: SearchBatch
+public typealias JobUpdates = AsyncMapSequence<AsyncStream<JobUpdate>, JobUpdate>
 
-    public init(identifier: UInt64, batch: SearchBatch) {
-        self.identifier = identifier
-        self.batch = batch
+private final class PendingProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: [LocalJobID: JobProgress] = [:]
+
+    /// 每个任务只排队一次进度，完成和断线事件始终单独入队。
+    func enqueue(_ update: JobUpdate, into events: AsyncStream<JobUpdate>.Continuation) {
+        lock.lock()
+        defer { lock.unlock() }
+        if case let .event(id, .progress(progress)) = update,
+           latest.updateValue(progress, forKey: id) != nil { return }
+        events.yield(update)
+    }
+
+    func take(_ update: JobUpdate) -> JobUpdate {
+        guard case let .event(id, .progress) = update else { return update }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let progress = latest.removeValue(forKey: id) else { return update }
+        return .event(id, .progress(progress))
     }
 }
 
@@ -111,16 +125,9 @@ public struct FileEventStreams: Sendable {
     /// One stream for all jobs rather than one per job: they arrive on a
     /// single connection, a job outlives the screen that started it, and the
     /// task list wants them all anyway.
-    public let jobEvents: AsyncStream<JobUpdate>
+    public let jobEvents: JobUpdates
 
     /// Matches from every running search job, in arrival order.
-    ///
-    /// Separate from `jobEvents` because the two carry different things: a
-    /// job event is lifecycle and the newest one supersedes the last, while a
-    /// batch of matches is content and dropping one loses results the user
-    /// will never see. So this stream is unbounded — which it can afford to
-    /// be, because `FilaProtocol.searchResultLimit` bounds a search at about
-    /// 160 batches however long it runs.
     ///
     /// One stream for every search, and an `AsyncStream` has one iterator, so
     /// the consumer is a single long-lived reader that fans batches out by
@@ -129,12 +136,13 @@ public struct FileEventStreams: Sendable {
     /// consuming before the first search does.
     public let searchResults: AsyncStream<SearchUpdate>
 
+    private let progress = PendingProgress()
     private let events: AsyncStream<JobUpdate>.Continuation
     private let matches: AsyncStream<SearchUpdate>.Continuation
 
     public init() {
         var events: AsyncStream<JobUpdate>.Continuation!
-        jobEvents = AsyncStream(bufferingPolicy: .bufferingNewest(256)) { events = $0 }
+        jobEvents = AsyncStream { events = $0 }.map { [progress] in progress.take($0) }
         self.events = events
 
         var matches: AsyncStream<SearchUpdate>.Continuation!
@@ -143,7 +151,7 @@ public struct FileEventStreams: Sendable {
     }
 
     public func yield(_ update: JobUpdate) {
-        events.yield(update)
+        progress.enqueue(update, into: events)
     }
 
     public func yield(_ update: SearchUpdate) {
@@ -177,15 +185,9 @@ public struct FileEventStreams: Sendable {
 /// is narrower, and `LocalFileServiceAdapter` maps this onto it.
 public protocol LocalFileAccess: AnyObject, Sendable {
     /// Progress and completion for every running job. See `FileEventStreams`.
-    var jobEvents: AsyncStream<JobUpdate> { get }
+    var jobEvents: JobUpdates { get }
     /// Matches from every running search job. See `FileEventStreams`.
     var searchResults: AsyncStream<SearchUpdate> { get }
-
-    /// The connection to the other process went away, and with it every job
-    /// that process was running for us. Set once, before the first request;
-    /// it may fire more than once for one disconnection, so what it does
-    /// must be idempotent. An in-process service never calls it.
-    var onLinkLost: (@Sendable () -> Void)? { get set }
 
     /// Which side answers, and whether that side is root.
     func hello() async throws -> LocalHello
@@ -233,6 +235,8 @@ public protocol LocalFileAccess: AnyObject, Sendable {
     /// atomic and is refused.
     func replaceItem(at target: String, withTemporary temporary: String) async throws
 
+    func replaceItemWithBackup(at target: String, withTemporary temporary: String, expecting version: FileVersion) async throws -> FileReplacement
+
     func mountPoints() async throws -> [MountPoint]
     func volumeInfo(for path: String) async throws -> VolumeInfo
     func extendedAttribute(_ name: String, at path: String) async throws -> Data
@@ -245,8 +249,8 @@ public protocol LocalFileAccess: AnyObject, Sendable {
     /// `searchResults` while its progress and completion arrive on
     /// `jobEvents` like any other job's. Stopping a search early is
     /// `cancelJob`.
-    func startJob(_ job: JobRequest) async throws -> UInt64
-    func cancelJob(_ identifier: UInt64) async throws
+    func startJob(_ job: JobRequest) async throws -> LocalJobID
+    func cancelJob(_ identifier: LocalJobID) async throws
 
     /// The *other* process's log after `sequence`, and the level it should
     /// capture at from now on. Empty when there is no other process: the

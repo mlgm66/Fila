@@ -1,4 +1,5 @@
 import AlertController
+import FilaBackendUI
 import FilaBackendKit
 import FilaProtocol
 import FilaTerminal
@@ -83,7 +84,7 @@ extension FileActions {
                             }
                         }
                     }
-                }
+                }.withFilledAlertButtons()
                 presenter.present(alert, animated: true)
             } catch { cleanup(); report(error) }
         }
@@ -148,7 +149,7 @@ extension FileActions {
                         Task { await self.installApp(path, staged: staged, manifest: manifest, applications: applications) }
                     }
                 }
-            }
+            }.withFilledAlertButtons()
             presenter.present(alert, animated: true)
         }
     }
@@ -235,7 +236,7 @@ extension FileActions {
             context.addAction(title: String.LocalizationValue("Open With…"), attribute: .accent) {
                 context.dispose { self.share([path]) }
             }
-        }
+        }.withFilledAlertButtons()
         presenter.present(alert, animated: true)
     }
 }

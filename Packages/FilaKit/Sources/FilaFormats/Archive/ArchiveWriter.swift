@@ -103,32 +103,25 @@ public final class ArchiveWriter: @unchecked Sendable {
     ) throws {
         var status = stat()
         guard fstat(descriptor, &status) == 0 else {
-            throw FormatFailure.damaged("fstat: errno \(errno)")
+            throw FormatFailure.system(errno: errno)
         }
         let password = password.flatMap { $0.isEmpty ? nil : $0 }
         guard password == nil || format == .zip else {
-            throw FormatFailure.unsupported("a password on a \(format.filenameExtension) archive")
+            throw FormatFailure.unsupported(.passwordUnsupported(format.filenameExtension))
         }
         guard let handle = archive_write_new() else { throw FormatFailure.system(errno: ENOMEM) }
         let output = ArchiveOutput(descriptor: descriptor)
         do {
-            let configuration: Int32
-            do {
-                configuration = try withArchiveLocale {
-                    format.configure(handle, zipCompression: zipCompression, encryption: password == nil ? nil : encryption)
-                }
-            } catch {
-                throw FormatFailure.damaged("locale: \(error)")
+            let configuration = try withArchiveLocale {
+                format.configure(handle, zipCompression: zipCompression, encryption: password == nil ? nil : encryption)
             }
             guard configuration == ARCHIVE_OK else {
-                throw FormatFailure.damaged(
-                    "format \(format.filenameExtension): "
-                        + (archive_error_string(handle).map { String(cString: $0) } ?? "this archive format cannot be created"),
-                )
+                let reason = archive_error_string(handle).map { FormatFailure.Detail.diagnostic(String(cString: $0)) }
+                throw FormatFailure.damaged(.context(.diagnostic(format.filenameExtension), reason ?? .unsupportedArchiveFormat))
             }
-            try Self.check(handle, archive_write_set_bytes_in_last_block(handle, 1), step: "bytes in last block")
+            try Self.check(handle, archive_write_set_bytes_in_last_block(handle, 1), step: .setBlockSize)
             if let password {
-                try Self.check(handle, archive_write_set_passphrase(handle, password), step: "passphrase")
+                try Self.check(handle, archive_write_set_passphrase(handle, password), step: .setPassword)
             }
             try Self.check(handle, archive_write_open(
                 handle,
@@ -140,7 +133,7 @@ public final class ArchiveWriter: @unchecked Sendable {
                         .write(buffer, count: count)
                 },
                 nil,
-            ), output: output, step: "open")
+            ), output: output, step: .openArchive)
         } catch {
             _ = withExtendedLifetime(output) { archive_write_free(handle) }
             throw error
@@ -238,7 +231,7 @@ public final class ArchiveWriter: @unchecked Sendable {
     public func finish() throws {
         guard !isFinished else { return }
         isFinished = true
-        try Self.check(handle, archive_write_close(handle), output: output, step: "close")
+        try Self.check(handle, archive_write_close(handle), output: output, step: .closeArchive)
     }
 
     private func append(
@@ -251,13 +244,13 @@ public final class ArchiveWriter: @unchecked Sendable {
         progress: ProgressHandler?,
         chunks: () throws -> Data?,
     ) throws {
-        guard !isFinished else { throw FormatFailure.damaged("the archive is already finished") }
+        guard !isFinished else { throw FormatFailure.damaged(.archiveFinished) }
         // The names this writer is handed are the app's own — a tree walk over
         // paths the daemon returned — so a `..` in one is a bug here rather than
         // an attack. It still refuses: an archive Fila wrote that attacks
         // whoever opens it next would be this app's fault either way.
         guard let path = ArchivePath.validated(declared) else {
-            throw FormatFailure.damaged("“\(declared)” is not a name an archive may carry")
+            throw FormatFailure.damaged(.invalidEntryName(declared))
         }
 
         guard let entry = archive_entry_new() else { throw FormatFailure.system(errno: ENOMEM) }
@@ -279,7 +272,7 @@ public final class ArchiveWriter: @unchecked Sendable {
         archive_entry_set_size(entry, filetype == S_IFREG ? byteCount : 0)
 
         try withArchiveLocale {
-            try Self.check(handle, archive_write_header(handle, entry), output: output, step: "header")
+            try Self.check(handle, archive_write_header(handle, entry), output: output, step: .writeHeader)
         }
 
         var written: Int64 = 0
@@ -310,9 +303,9 @@ public final class ArchiveWriter: @unchecked Sendable {
         // user a file that is not what was on disk. A failure the user can see
         // beats a corruption they cannot.
         guard filetype != S_IFREG || written == byteCount else {
-            throw FormatFailure.damaged("“\(path)” changed size while it was being archived")
+            throw FormatFailure.damaged(.changedSize(path))
         }
-        try Self.check(handle, archive_write_finish_entry(handle), output: output, step: "finish entry")
+        try Self.check(handle, archive_write_finish_entry(handle), output: output, step: .finishEntry)
     }
 
     /// Seconds since 1970, clamped rather than trapped.
@@ -346,20 +339,22 @@ public final class ArchiveWriter: @unchecked Sendable {
         _ handle: OpaquePointer,
         _ status: Int32,
         output: ArchiveOutput? = nil,
-        step: String,
+        step: FormatFailure.Detail,
     ) throws {
         if let failure = output?.failure {
+
             throw failure == ENOSPC
                 ? FormatFailure.system(errno: ENOSPC)
-                : FormatFailure.damaged("\(step): errno \(failure)")
+                : FormatFailure.damaged(.context(step, .diagnostic("errno \(failure)")))
         }
         guard status != ARCHIVE_OK, status != ARCHIVE_WARN else { return }
+
         switch archiveFailure(handle) {
         case let .system(code) where code == ENOSPC:
             throw FormatFailure.system(errno: ENOSPC)
-        case let .damaged(detail): throw FormatFailure.damaged("\(step): \(detail)")
-        case let .unsupported(detail): throw FormatFailure.unsupported("\(step): \(detail)")
-        case let .system(code): throw FormatFailure.damaged("\(step): errno \(code)")
+        case let .damaged(detail): throw FormatFailure.damaged(.context(step, detail))
+        case let .unsupported(detail): throw FormatFailure.unsupported(.context(step, detail))
+        case let .system(code): throw FormatFailure.damaged(.context(step, .diagnostic("errno \(code)")))
         case let other: throw other
         }
     }

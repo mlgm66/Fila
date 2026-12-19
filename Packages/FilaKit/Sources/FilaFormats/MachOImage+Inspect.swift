@@ -38,7 +38,7 @@ extension MachOImage {
     /// Its URL-based MachOFile and live-process MachOImage are deliberately not
     /// used: neither is a substitute for the descriptor the daemon handed back.
     public func inspect(_ slice: Slice) throws -> Inspection {
-        guard slices.contains(slice) else { throw FormatFailure.damaged("this architecture is not in the file") }
+        guard slices.contains(slice) else { throw FormatFailure.damaged(.architectureNotFound) }
         let headerSize = slice.isSixtyFourBit ? 32 : 28
         let header = try reader.read(at: slice.offset, count: headerSize)
         let flags: UInt32 = try header.integer(at: 24, bigEndian: slice.isBigEndian)
@@ -47,7 +47,7 @@ extension MachOImage {
         guard count <= 16384, UInt64(count) * 8 <= length,
               Int64(length) <= min(slice.byteCount - Int64(headerSize), 16 * 1024 * 1024)
         else {
-            throw FormatFailure.damaged("its load commands could not be read")
+            throw FormatFailure.damaged(.unreadableLoadCommands)
         }
         let data = try reader.read(at: slice.offset + Int64(headerSize), count: Int(length))
         var result = Inspection()
@@ -55,23 +55,23 @@ extension MachOImage {
         var cursor = 0
         for _ in 0 ..< count {
             try Task.checkCancellation()
-            guard data.count - cursor >= 8 else { throw FormatFailure.damaged("its load command list is truncated") }
+            guard data.count - cursor >= 8 else { throw FormatFailure.damaged(.truncatedLoadCommands) }
             let command: UInt32 = try data.integer(at: cursor, bigEndian: slice.isBigEndian)
             let size = try Int(data.integer(at: cursor + 4, bigEndian: slice.isBigEndian) as UInt32)
             guard size >= 8, size % (slice.isSixtyFourBit ? 8 : 4) == 0, size <= data.count - cursor else {
-                throw FormatFailure.damaged("part of its header is the wrong size")
+                throw FormatFailure.damaged(.invalidHeaderSize)
             }
             let bytes = data.subdata(in: cursor ..< cursor + size)
             let name = MachOKit.LoadCommandType(rawValue: command)?.description ?? String(format: "0x%08X", command)
             result.loadCommands.append("\(name) · \(size) B")
             if command == 0x8000_001C {
-                guard size >= 12 else { throw FormatFailure.damaged("its runpaths could not be read") }
+                guard size >= 12 else { throw FormatFailure.damaged(.unreadableRunpaths) }
                 let relative: UInt32 = try bytes.integer(at: 8, bigEndian: slice.isBigEndian)
-                guard relative >= 12, relative < size else { throw FormatFailure.damaged("a runpath entry is invalid") }
+                guard relative >= 12, relative < size else { throw FormatFailure.damaged(.invalidRunpath) }
                 try result.runpaths.append(Self.terminatedString(bytes, at: Int(relative), limit: size))
             }
             if let minimum = Self.decodedCommandSizes[command] {
-                guard size >= minimum else { throw FormatFailure.damaged("a load command is truncated") }
+                guard size >= minimum else { throw FormatFailure.damaged(.truncatedLoadCommand) }
                 // One fully validated command per iterator. Unknown commands
                 // never enter the upstream pointer conversion dispatch.
                 var iterator = MachOFile.LoadCommands.Iterator(
@@ -80,13 +80,13 @@ extension MachOImage {
                     isSwapped: slice.isBigEndian,
                 )
                 guard let decoded = iterator.next() else {
-                    throw FormatFailure.damaged("a load command could not be read")
+                    throw FormatFailure.damaged(.unreadableLoadCommand)
                 }
                 try Self.apply(decoded, bytes: bytes, slice: slice, into: &result)
             }
             cursor += size
         }
-        guard cursor == data.count else { throw FormatFailure.damaged("its load commands do not match the header") }
+        guard cursor == data.count else { throw FormatFailure.damaged(.mismatchedLoadCommands) }
         try readSigningIdentity(slice, into: &result)
         return result
     }
@@ -136,7 +136,7 @@ extension MachOImage {
             ))
         case let .buildVersion(version):
             guard UInt64(version.layout.ntools) * 8 <= bytes.count - 24 else {
-                throw FormatFailure.damaged("its version information is truncated")
+                throw FormatFailure.damaged(.truncatedVersion)
             }
             result.platform = version.platform.description
             result.minimumOS = version.minos.description
@@ -162,7 +162,7 @@ extension MachOImage {
         case let .sourceVersion(version): result.sourceVersion = version.version.description
         case let .main(entry):
             guard entry.layout.entryoff < slice.byteCount else {
-                throw FormatFailure.damaged("its entry offset is outside this architecture")
+                throw FormatFailure.damaged(.invalidEntryOffset)
             }
             result.entryOffset = entry.layout.entryoff
         case let .symtab(table):
@@ -172,7 +172,7 @@ extension MachOImage {
                   UInt64(table.layout.stroff) <= slice.byteCount,
                   UInt64(table.layout.strsize) <= UInt64(slice.byteCount) - UInt64(table.layout.stroff)
             else {
-                throw FormatFailure.damaged("its symbols are outside this architecture")
+                throw FormatFailure.damaged(.symbolsOutOfBounds)
             }
             result.symbolCount = table.layout.nsyms
         default: break
@@ -195,7 +195,7 @@ extension MachOImage {
         guard offset <= slice.byteCount, fileSize <= UInt64(slice.byteCount) - offset,
               UInt64(sections) * UInt64(sectionSize) <= bytes.count - headerSize
         else {
-            throw FormatFailure.damaged("a segment or section is outside this architecture")
+            throw FormatFailure.damaged(.segmentOutOfBounds)
         }
         let names = (0 ..< Int(sections)).map { fixedString(bytes, at: headerSize + $0 * sectionSize, count: 16) }
         let permissions = (protection.contains(.read) ? "r" : "-")
@@ -219,7 +219,7 @@ extension MachOImage {
         guard offset >= 0, offset < limit, limit <= bytes.count,
               let end = bytes[offset ..< limit].firstIndex(of: 0)
         else {
-            throw FormatFailure.damaged("a name inside it is truncated")
+            throw FormatFailure.damaged(.truncatedName)
         }
         return String(decoding: bytes[offset ..< end], as: UTF8.self)
     }
@@ -237,19 +237,19 @@ extension MachOImage {
         let length = try Int64(head.bigEndian(at: 4) as UInt32)
         let count = try Int(head.bigEndian(at: 8) as UInt32)
         guard length <= signature.byteCount, count <= 64, 12 + count * 8 <= length else {
-            throw FormatFailure.damaged("its code signature is invalid")
+            throw FormatFailure.damaged(.invalidSignature)
         }
         let index = try reader.read(at: signature.offset + 12, count: count * 8)
         for number in 0 ..< count {
             let offset = try Int64(index.bigEndian(at: number * 8 + 4) as UInt32)
             guard offset >= 12 + count * 8, offset <= length - 8 else {
-                throw FormatFailure.damaged("its code signature is invalid")
+                throw FormatFailure.damaged(.invalidSignature)
             }
             let blobHeader = try reader.read(at: signature.offset + offset, count: 8)
             guard try blobHeader.bigEndian(at: 0) as UInt32 == 0xFADE_0C02 else { continue }
             let blobLength = try Int64(blobHeader.bigEndian(at: 4) as UInt32)
             guard blobLength >= 44, blobLength <= length - offset else {
-                throw FormatFailure.damaged("its code signature is truncated")
+                throw FormatFailure.damaged(.truncatedSignature)
             }
             let directory = try reader.read(at: signature.offset + offset, count: Int(min(blobLength, 52)))
             let version: UInt32 = try directory.bigEndian(at: 8)
@@ -259,7 +259,7 @@ extension MachOImage {
                 guard relative != 0 else { return nil }
                 let minimum: Int64 = version >= 0x20200 ? 52 : 44
                 guard relative >= minimum, relative < blobLength else {
-                    throw FormatFailure.damaged("its signing identifier is invalid")
+                    throw FormatFailure.damaged(.invalidSigningIdentifier)
                 }
                 let bytes = try reader.read(
                     at: signature.offset + offset + relative,
@@ -270,7 +270,7 @@ extension MachOImage {
             result.isAdHoc = flags & 2 != 0
             result.signingIdentifier = try string(identifier)
             if version >= 0x20200 {
-                guard directory.count >= 52 else { throw FormatFailure.damaged("its team identifier is truncated") }
+                guard directory.count >= 52 else { throw FormatFailure.damaged(.truncatedTeamIdentifier) }
                 result.teamIdentifier = try string(Int64(directory.bigEndian(at: 48) as UInt32))
             }
             return

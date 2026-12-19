@@ -107,8 +107,8 @@ struct LocalFileServiceTests {
             JobRequest(kind: .copy, sources: [scratch.path("tree")], destination: destination),
         )
         var outcome: FilaFailure?
-        for await update in link.jobEvents where update.identifier == identifier {
-            if case let .completed(failure, _) = update.event {
+        for await case let .event(id, event) in link.jobEvents where id == identifier {
+            if case let .completed(failure, _) = event {
                 outcome = failure
                 break
             }
@@ -178,4 +178,28 @@ final class LocalScratch {
 func exists(_ path: String) -> Bool {
     var found = stat()
     return lstat(path, &found) == 0
+}
+
+final class CancelableLog<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var log: [Element] = []
+    private var once: (@Sendable () -> Void)?
+
+    func append(_ element: Element) {
+        lock.withLock { log.append(element) }
+    }
+
+    var reports: [Element] {
+        lock.withLock { log }
+    }
+
+    var cancelOnce: (@Sendable () -> Void)? {
+        get {
+            lock.withLock {
+                defer { once = nil }
+                return once
+            }
+        }
+        set { lock.withLock { once = newValue } }
+    }
 }

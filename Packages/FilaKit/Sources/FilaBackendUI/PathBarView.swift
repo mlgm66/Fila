@@ -3,62 +3,6 @@
     import Then
     import UIKit
 
-    /// Holds the button's touch-down back until the finger lifts, and knows
-    /// whether a finger is still on the button. UIButton opens its primary
-    /// menu from the touch-down it is given, so a tap reaches it only after
-    /// the lift; its context-menu interaction recognizes a hold on its own
-    /// recognizer while the finger is still down. Only a held finger chooses
-    /// the hold menu: an activation with no finger at all — VoiceOver's
-    /// double-tap, Full Keyboard Access — gets the tap menu, whatever the
-    /// last touch was.
-    ///
-    /// "Held" is read from the touch itself, not from this recognizer's
-    /// state: when the hold is recognized UIKit may fail, reset or cancel
-    /// this recognizer before it asks for the menu, but the finger's phase
-    /// is still what the finger is doing. The lift is also recorded as it
-    /// arrives, before the delayed touch-down is handed to the button, so a
-    /// tap never reads as a hold however that delivery reports its phase.
-    /// The reference is weak, as UIKit asks of anything that keeps a touch.
-    private final class HeldTouch: UIGestureRecognizer {
-        private weak var touch: UITouch?
-        private var lifted = true
-
-        var isHeld: Bool {
-            guard !lifted, let touch else { return false }
-            return touch.phase == .began || touch.phase == .moved || touch.phase == .stationary
-        }
-
-        override func touchesBegan(_ touches: Set<UITouch>, with _: UIEvent) {
-            touch = touches.first
-            lifted = false
-        }
-
-        override func touchesMoved(_: Set<UITouch>, with _: UIEvent) {}
-        override func touchesEnded(_: Set<UITouch>, with _: UIEvent) {
-            lifted = true
-            state = .failed
-        }
-
-        override func touchesCancelled(_: Set<UITouch>, with _: UIEvent) {
-            state = .failed
-        }
-    }
-
-    private final class CurrentCrumbButton: UIButton {
-        var longPressMenu: UIMenu?
-        weak var heldTouch: HeldTouch?
-
-        override func contextMenuInteraction(
-            _ interaction: UIContextMenuInteraction,
-            configurationForMenuAtLocation location: CGPoint,
-        ) -> UIContextMenuConfiguration? {
-            guard heldTouch?.isHeld == true, let longPressMenu else {
-                return super.contextMenuInteraction(interaction, configurationForMenuAtLocation: location)
-            }
-            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in longPressMenu }
-        }
-    }
-
     /// The breadcrumb.
     ///
     /// A horizontal scroller rather than a truncated label: paths on a jailbroken
@@ -78,7 +22,7 @@
     /// What a crumb *is* — a folder, a share, a catalogue, an app — is the
     /// caller's: the bar draws titles and icons and reports which crumb was
     /// tapped. The last crumb is where the screen is, drawn as the one dark name
-    /// in a row of grey ones. A screen may give that current crumb a menu.
+    /// in a row of grey ones.
     public final class PathBarView: UIScrollView {
         /// One step of the path: what it says, what it looks like, and the
         /// opaque value the caller wants back when it is tapped.
@@ -96,18 +40,7 @@
 
         public var onSelect: ((Crumb) -> Void)?
 
-        /// The current crumb's tap menu. The crumb is drawn the same with or
-        /// without one.
-        var currentMenu: UIMenu? {
-            didSet { currentButton.menu = currentMenu }
-        }
-
-        var currentLongPressMenu: UIMenu? {
-            didSet { currentButton.longPressMenu = currentLongPressMenu }
-        }
-
         private let text = UITextView()
-        private let currentButton = CurrentCrumbButton(type: .custom)
         private var textWidth: Constraint?
         private var revealsCurrentComponent = true
         private var lastViewportWidth: CGFloat = 0
@@ -133,7 +66,6 @@
         override public init(frame: CGRect) {
             super.init(frame: frame)
             showsHorizontalScrollIndicator = false
-            // A bar item's view: the bar owns the insets, not the safe area.
             contentInsetAdjustmentBehavior = .never
             marker.do {
                 $0.backgroundColor = tintColor.withAlphaComponent(Self.markerAlpha)
@@ -153,20 +85,6 @@
                 $0.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
             }
             addSubview(text)
-            // A transparent menu button covers only the current crumb. Ancestors
-            // remain text targets, and the scroll view still owns horizontal pans.
-            currentButton.do {
-                $0.showsMenuAsPrimaryAction = true
-                $0.backgroundColor = .clear
-                $0.isHidden = true
-            }
-            let held = HeldTouch(target: nil, action: nil).then {
-                $0.delaysTouchesBegan = true
-                $0.cancelsTouchesInView = false
-            }
-            currentButton.addGestureRecognizer(held)
-            currentButton.heldTouch = held
-            addSubview(currentButton)
             text.snp.makeConstraints { make in
                 make.leading.equalTo(contentLayoutGuide).offset(FilaUI.Spacing.large)
                 make.trailing.equalTo(contentLayoutGuide).offset(-FilaUI.Spacing.large)
@@ -239,8 +157,6 @@
             text.attributedText = line
             text.accessibilityLabel = crumbs.map(\.title).joined(separator: " › ")
             text.accessibilityCustomActions = actions
-            currentButton.accessibilityLabel = crumbs.last?.title
-            currentButton.isHidden = currentMenu == nil || crumbs.isEmpty
             textWidth?.update(offset: ceil(text.sizeThatFits(CGSize(
                 width: CGFloat.greatestFiniteMagnitude,
                 height: CGFloat.greatestFiniteMagnitude,
@@ -250,7 +166,7 @@
             }
         }
 
-        public func revealCurrentComponent() {
+        private func revealCurrentComponent() {
             revealsCurrentComponent = true
             setNeedsLayout()
         }
@@ -314,25 +230,6 @@
                 )
             }
             marker.isHidden = marker.frame.isEmpty || marker.frame.isInfinite
-            if currentMenu != nil,
-               let start = text.position(from: text.beginningOfDocument, offset: currentTapRange.location),
-               let end = text.position(from: start, offset: currentTapRange.length),
-               let range = text.textRange(from: start, to: end)
-            {
-                // From the current crumb's own first glyph, so the chevron before
-                // it stays the previous crumb's target, out over the empty
-                // trailing margin, where nothing else can be tapped.
-                let glyphs = text.convert(text.firstRect(for: range), to: self)
-                currentButton.frame = CGRect(
-                    x: glyphs.minX,
-                    y: 0,
-                    width: glyphs.width + FilaUI.Spacing.large,
-                    height: bounds.height,
-                )
-                currentButton.isHidden = glyphs.isEmpty || glyphs.isInfinite
-            } else {
-                currentButton.isHidden = true
-            }
             if abs(bounds.width - lastViewportWidth) > 0.5 {
                 lastViewportWidth = bounds.width
                 revealsCurrentComponent = true

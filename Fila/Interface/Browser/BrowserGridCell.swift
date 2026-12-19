@@ -10,6 +10,9 @@ final class BrowserGridCell: UICollectionViewCell {
     private let image = UIImageView()
     private let appBadge = UIImageView()
     private let label = UILabel()
+    private var baseName = ""
+    private var baseAccessibilityLabel = ""
+    private var appliedTags: [FileTagValue] = []
     /// Identifies the load in flight, so a cell that was reused mid-read does
     /// not end up showing the previous file's thumbnail.
     private var token = UUID()
@@ -56,6 +59,8 @@ final class BrowserGridCell: UICollectionViewCell {
         // read — the name label under the icon is what VoiceOver stops on.
         isAccessibilityElement = true
         accessibilityTraits = .button
+        contentView.layer.cornerRadius = 8
+        contentView.clipsToBounds = true
     }
 
     @available(*, unavailable)
@@ -81,24 +86,15 @@ final class BrowserGridCell: UICollectionViewCell {
     }
 
     func configure(node: FileNode, path: String, session: FileSession, decoration: FolderDecoration? = nil) {
-        thumbnailTask?.cancel()
         let presentation = node.kind == .directory ? decoration : nil
-        label.text = presentation.map {
-            [$0.name, $0.detail].compactMap(\.self).map(FilePresentation.visibleName).joined(separator: "\n")
-        } ?? FilePresentation.visibleName(node.name)
-        label.textColor = presentation == nil ? .label : .systemBrown
+        configureDisplay(
+            name: node.name, title: presentation?.name, detail: presentation?.detail, icon: FilePresentation.image(for: node),
+            labelColor: presentation == nil ? .label : .systemBrown, dimmed: node.isHidden,
+        )
         let isApplication = presentation != nil && URL(fileURLWithPath: node.name).pathExtension.lowercased() == "app"
         appBadge.isHidden = presentation == nil || isApplication
-        accessibilityLabel = [presentation?.name, presentation?.detail, node.name]
-            .compactMap(\.self)
-            .joined(separator: ", ")
-        image.showIcon(FilePresentation.image(for: node))
-        image.alpha = node.isHidden ? 0.5 : 1
-        contentView.layer.cornerRadius = 8
-        contentView.clipsToBounds = true
 
-        let token = UUID()
-        self.token = token
+        let token = self.token
         if let presentation, let artwork = SystemCapabilities.applicationArtwork {
             // Same seam as the thumbnail: cached artwork now, the rest later,
             // and only onto the cell that is still showing this node.
@@ -117,10 +113,79 @@ final class BrowserGridCell: UICollectionViewCell {
             }
         }
         guard FilePresentation.canHavePicture(node) else { return }
+        showThumbnail { await FilePresentation.picture(for: path, node: node, session: session) }
+    }
+
+    func configure(name: String, kind: FileKind, detail: String?, unavailable: Bool) {
+        configureDisplay(
+            name: name, title: nil, detail: detail, icon: FilePresentation.image(kind: kind, name: name),
+            labelColor: unavailable ? .secondaryLabel : .label, dimmed: unavailable,
+        )
+        appBadge.isHidden = true
+    }
+
+    private func configureDisplay(name: String, title: String?, detail: String?, icon: UIImage?, labelColor: UIColor, dimmed: Bool) {
+        thumbnailTask?.cancel()
+        token = UUID()
+        baseName = [title ?? name, detail].compactMap(\.self).map(FilePresentation.visibleName).joined(separator: "\n")
+        appliedTags = []
+        label.text = baseName
+        label.textColor = labelColor
+        baseAccessibilityLabel = [title ?? name, detail, title == nil ? nil : name].compactMap(\.self).joined(separator: ", ")
+        accessibilityLabel = baseAccessibilityLabel
+        image.showIcon(icon)
+        image.alpha = dimmed ? 0.5 : 1
+    }
+
+    func showThumbnail(_ picture: @escaping () async -> FilePresentation.Picture?) {
+        let token = self.token
         thumbnailTask = Task { [weak self] in
-            let picture = await FilePresentation.picture(for: path, node: node, session: session)
-            guard let self, self.token == token, let picture else { return }
+            guard let picture = await picture(), let self, self.token == token, !Task.isCancelled else { return }
             image.show(picture)
+        }
+    }
+
+    static func layoutSection(for environment: NSCollectionLayoutEnvironment) -> NSCollectionLayoutSection {
+        let columns = max(2, Int(environment.container.effectiveContentSize.width / 112))
+        let item = NSCollectionLayoutItem(layoutSize: NSCollectionLayoutSize(
+            widthDimension: .fractionalWidth(1),
+            heightDimension: .fractionalHeight(1),
+        ))
+        let height = 84 + UIFont.preferredFont(forTextStyle: .footnote).lineHeight * 2
+        let group = NSCollectionLayoutGroup.horizontal(
+            layoutSize: NSCollectionLayoutSize(
+                widthDimension: .fractionalWidth(1),
+                heightDimension: .absolute(height),
+            ),
+            subitem: item,
+            count: columns,
+        )
+        group.interItemSpacing = .fixed(FilaUI.Spacing.small)
+        let section = NSCollectionLayoutSection(group: group)
+        section.interGroupSpacing = FilaUI.Spacing.small
+        section.contentInsets = .init(
+            top: FilaUI.Spacing.small,
+            leading: FilaUI.Spacing.medium,
+            bottom: FilaUI.Spacing.small,
+            trailing: FilaUI.Spacing.medium,
+        )
+        return section
+    }
+
+    func setFileTags(_ tags: [FileTagValue]) {
+        guard tags != appliedTags else { return }
+        appliedTags = tags
+        accessibilityLabel = ([baseAccessibilityLabel] + tags.map(\.name)).joined(separator: ", ")
+        if let photo = tagDotsImage(tags) {
+            let attachment = NSTextAttachment()
+            attachment.image = photo
+            attachment.bounds = CGRect(x: 0, y: (label.font.capHeight - photo.size.height) / 2,
+                                       width: photo.size.width, height: photo.size.height)
+            let text = NSMutableAttributedString(attachment: attachment)
+            text.append(NSAttributedString(string: " " + baseName))
+            label.attributedText = text
+        } else {
+            label.text = baseName
         }
     }
 }

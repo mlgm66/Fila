@@ -119,6 +119,7 @@ final class JobTally {
             itemsDone: itemsDone,
             itemsTotal: 0,
             currentPath: currentPath,
+            isCommitting: job.isCommitting,
         ))
     }
 }

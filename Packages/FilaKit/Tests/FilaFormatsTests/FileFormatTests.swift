@@ -24,6 +24,96 @@ struct FileFormatTests {
         #expect(FileFormat.detect(name: "state.zqx") == nil)
     }
 
+    @Test
+    func `Associations use the longest matching suffix regardless of case`() {
+        #expect(FileAssociation.matching("BACKUP.TAR.GZ")?.suffix == "tar.gz")
+        #expect(FileAssociation.matching("BACKUP.GZ")?.suffix == "gz")
+        #expect(FileAssociation.matching("/tmp/archive.tar/.env")?.suffix == "env")
+        #expect(FileAssociation.matching("archive.tar.unknown") == nil)
+        #expect(FileAssociation.matching("script.svg")?.formats == [.image, .text, .binary])
+        #expect(FileAssociation.matching("photo.png")?.formats == [.image, .binary])
+    }
+
+    @Test
+    func `Outline fonts require a plausible header and keep four independent associations`() throws {
+        let header = Data([
+            0, 1, 0, 0, 0, 1, 0, 16, 0, 0, 0, 0,
+            0x67, 0x6C, 0x79, 0x66, 0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0, 4,
+        ])
+        #expect(FileFormat.detect(head: header, name: "unnamed") == .font)
+        #expect(FileFormat.detect(head: header.prefix(4), name: "unnamed") == .binary)
+        #expect(FileFormat.detect(head: Data("%PDF-1.4".utf8), name: "wrong.TTF") == .pdf)
+        var webFont = Data(count: 48)
+        webFont.replaceSubrange(0 ..< 4, with: "wOF2".utf8)
+        webFont[11] = 48
+        webFont[13] = 1
+        #expect(FileFormat.detect(head: webFont, name: "wrong.ttf") == .binary)
+        for suffix in ["ttf", "otf", "ttc", "dfont"] {
+            let association = try #require(FileAssociation.matching("sample." + suffix.uppercased()))
+            #expect(association.suffix == suffix)
+            #expect(association.formats == [.font, .binary])
+        }
+        for suffix in ["woff", "woff2"] {
+            #expect(FileAssociation.matching("sample." + suffix) == nil)
+        }
+    }
+
+    @Test
+    func `Invalid font resource references and truncated outlines are rejected`() {
+        var data = Data(count: 96)
+        data[3] = 16
+        data[7] = 32
+        data[11] = 16
+        data[15] = 64
+        data[57] = 28
+        data[59] = 50
+        data.replaceSubrange(62 ..< 66, with: "sfnt".utf8)
+        data[69] = 10
+        data[72] = 0xFF
+        data[73] = 0xFF
+        data[77] = 16
+        #expect(throws: FormatFailure.notRecognised) { try FontPreview(data: data, name: "past-data.dfont") }
+        data[69] = 4
+        #expect(throws: FormatFailure.notRecognised) { try FontPreview(data: data, name: "overlapping-map.dfont") }
+        #expect(throws: FormatFailure.notRecognised) { try FontPreview(data: Data("OTTO".utf8), name: "truncated.otf") }
+    }
+
+    #if os(macOS)
+    @Test(arguments: ["Apple Symbols.ttf", "SFNS.ttf"].filter {
+        FileManager.default.fileExists(atPath: "/System/Library/Fonts/" + $0)
+    })
+    func `Noncanonical search hints and named instances do not hide readable sfnt faces`(name: String) throws {
+        let url = URL(fileURLWithPath: "/System/Library/Fonts/" + name)
+        let data = try Data(contentsOf: url)
+        #expect(FileFormat.detect(head: data, name: "") == .font)
+        let preview = try FontPreview(data: data, name: name)
+        #expect(preview.faces.count == 1)
+        #expect(!preview.faces[0].specimen.isEmpty)
+        if name == "SFNS.ttf" { #expect(preview.faces[0].weight != nil) }
+    }
+    #endif
+
+    @Test
+    func `TypeScript and MPEG transport streams can share a suffix`() {
+        #expect(FileFormat.detect(head: Data("const value = 1".utf8), name: "source.ts") == .text)
+        var stream = Data(count: FileFormat.detectionByteCount)
+        for offset in [0, 188, 376] {
+            stream[offset] = 0x47
+        }
+        #expect(FileFormat.detect(head: stream, name: "video.ts") == .video)
+        #expect(FileFormat.detect(head: Self.zip, name: "f.ts") == .archive)
+    }
+
+    @Test
+    func `Asset catalogs need the CAR name and BOM store signature`() {
+        let store = Data("BOMStore\0\0\0\u{1}".utf8)
+        #expect(FileFormat.detect(name: "Assets.CAR") == .assetCatalog)
+        #expect(FileFormat.detect(head: store, name: "Assets.CAR") == .assetCatalog)
+        #expect(FileFormat.detect(head: store, name: "package.bom") == .binary)
+        #expect(FileFormat.detect(head: Data("a text file".utf8), name: "Assets.car") == .text)
+        #expect(FileFormat.detect(head: Self.zip, name: "Assets.car") == .archive)
+    }
+
     /// The system declares `.bin` as MacBinary, an archive. On a device it is
     /// firmware or a dump, and its archive browser was empty or a failure.
     @Test
@@ -63,6 +153,14 @@ struct FileFormatTests {
         #expect(FileFormat.detect(head: Data([0x01, 0x02, 0x03]), name: "unknown") == .binary)
     }
 
+    @Test(arguments: ["page.html", "page.HTM", "page.xhtml"])
+    func `HTML opens in the page viewer while known signatures take priority`(name: String) {
+        let source = Data("<!doctype html><p>Preview</p>".utf8)
+        #expect(FileFormat.detect(name: name) == .html)
+        #expect(FileFormat.detect(head: source, name: name) == .html)
+        #expect(FileFormat.detect(head: Data("%PDF-1.7".utf8), name: name) == .pdf)
+    }
+
     @Test
     func `System types cover formats outside the extension table`() {
         #expect(FileFormat.detect(head: Data(), name: "picture.svg") == .image)
@@ -70,14 +168,21 @@ struct FileFormatTests {
         #expect(FileFormat.detect(head: Data(), name: "animation.caml") == .text)
     }
 
+    @Test(arguments: ["apng", "avif", "ico", "jp2", "psd", "tga"])
+    func `Raster preview routes do not depend on the OS type database`(ext: String) {
+        #expect(FileFormat.detect(name: "picture.\(ext)") == .image)
+    }
+
     private static let zip = Data([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00])
     private static let compoundFile = Data([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00])
 
-    @Test(arguments: ["report.docx", "deck.pptx", "sheet.XLSX", "notes.pages", "budget.numbers", "talk.key", "macro.xlsm"])
+    @Test(arguments: [
+        "report.docx", "deck.pptx", "sheet.XLSX", "notes.pages", "budget.numbers", "talk.key", "macro.xlsm",
+        "macro.dotm", "sheet.xlsb",
+    ])
     func `A ZIP named as a document is that document, not an archive`(name: String) {
         #expect(FileFormat.detect(head: Self.zip, name: name) == .document)
         #expect(FileFormat.detect(name: name) == .document)
-        #expect(FileFormat.documentMIMEType(name: name) != nil)
     }
 
     @Test(arguments: ["report.doc", "deck.ppt", "sheet.xls", "show.pps"])
@@ -88,7 +193,7 @@ struct FileFormatTests {
     @Test
     func `RTF is a document when its bytes say RTF`() {
         #expect(FileFormat.detect(head: Data("{\\rtf1\\ansi hello}".utf8), name: "letter.rtf") == .document)
-        #expect(FileFormat.documentMIMEType(name: "letter.rtf") == "application/rtf")
+        #expect(FileFormat.detect(name: "letter.rtf") == .document)
     }
 
     @Test
@@ -115,8 +220,7 @@ struct FileFormatTests {
     }
 
     @Test(arguments: ["archive.zip", "notes.txt", "spreadsheet.csv", "notes.odt", "unnamed"])
-    func `Names outside the document table have no document MIME type`(name: String) {
-        #expect(FileFormat.documentMIMEType(name: name) == nil)
+    func `Names outside the document table are not documents`(name: String) {
         #expect(FileFormat.detect(name: name) != .document)
     }
 

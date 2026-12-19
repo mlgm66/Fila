@@ -1,6 +1,5 @@
 import Combine
 import FilaBackendUI
-import SnapKit
 import Then
 import UIKit
 
@@ -55,20 +54,7 @@ final class TransfersViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
 
-        let configuration = UICollectionLayoutListConfiguration(appearance: .insetGrouped).with {
-            $0.headerMode = .supplementary
-            $0.footerMode = .supplementary
-        }
-        collectionView = UICollectionView(
-            frame: .zero,
-            collectionViewLayout: UICollectionViewCompositionalLayout.list(using: configuration),
-        )
-        collectionView.delegate = self
-        view.addSubview(collectionView)
-        collectionView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-
+        collectionView = makeInsetGroupedList()
         buildDataSource()
         apply()
 
@@ -91,44 +77,19 @@ final class TransfersViewController: UIViewController {
             guard let self, let operation = center.operations.first(where: { $0.id == id }) else { return }
             cell.configure(operation)
         }
-        let header = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
-            elementKind: UICollectionView.elementKindSectionHeader,
-        ) { [weak self] view, _, indexPath in
-            guard let self else { return }
-            var content = UIListContentConfiguration.groupedHeader()
-            let section = dataSource.sectionIdentifier(for: indexPath.section)
-            content.text = section == .running
-                ? String(localized: "In Progress")
-                : String(localized: "Recent")
-            view.contentConfiguration = content
-            // So the rotor can jump between the two sections; a grouped
-            // header cell is plain static text without this.
-            view.accessibilityTraits = .header
-        }
-        let footer = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
-            elementKind: UICollectionView.elementKindSectionFooter,
-        ) { [weak self] view, _, indexPath in
-            var content = UIListContentConfiguration.groupedFooter()
-            // The honest part. `filad` runs a job for the connection that asked
-            // for it and cancels every one of a peer's jobs when the peer goes
-            // away, so this is not a background queue and must not look like one.
-            content.text = self?.dataSource.sectionIdentifier(for: indexPath.section) == .running
-                ? String(localized: "Tasks stop if you close Fila.")
-                : nil
-            view.contentConfiguration = content
-        }
-
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collection, indexPath, id in
             collection.dequeueConfiguredReusableCell(using: cell, for: indexPath, item: id)
         }
-        dataSource.supplementaryViewProvider = { collection, kind, indexPath in
-            switch kind {
-            case UICollectionView.elementKindSectionHeader:
-                collection.dequeueConfiguredReusableSupplementary(using: header, for: indexPath)
-            default:
-                collection.dequeueConfiguredReusableSupplementary(using: footer, for: indexPath)
-            }
-        }
+        dataSource.installGroupedHeadersAndFooters(
+            header: { section in
+                section == .running ? String(localized: "In Progress") : String(localized: "Recent")
+            },
+            footer: { section, content in
+                if section == .running {
+                    content.text = String(localized: "Tasks stop if you close Fila.")
+                }
+            },
+        )
     }
 
     private func apply() {
@@ -195,9 +156,25 @@ final class TransfersViewController: UIViewController {
 }
 
 extension TransfersViewController: UICollectionViewDelegate {
-    /// A transfer is not a destination. Everything a row can do — undo, cancel
-    /// — is a button on the row.
-    func collectionView(_: UICollectionView, shouldSelectItemAt _: IndexPath) -> Bool {
-        false
+    private func operation(at indexPath: IndexPath) -> OperationCenter.Operation? {
+        guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return center.operations.first { $0.id == id }
+    }
+
+    func collectionView(_: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
+        operation(at: indexPath).map { $0.isRunning && $0.kind.canReopen } ?? false
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        collectionView.deselectItem(at: indexPath, animated: true)
+        guard let operation = operation(at: indexPath), operation.isRunning, operation.kind.canReopen else { return }
+        switch operation.state {
+        case .waitingForConflict:
+            center.presentConflict(for: operation.id, from: self)
+        case .running:
+            OperationCoverViewController.present(.operation(operation.id, in: center), from: self, delayed: false)
+        case .finished, .interrupted:
+            break
+        }
     }
 }

@@ -1,4 +1,5 @@
 import FilaBackendUI
+import FilaFormats
 import FilaMedia
 import FilaProtocol
 import ImageIO
@@ -6,13 +7,7 @@ import SnapKit
 import Then
 import UIKit
 
-/// One image, with pinch and double-tap zoom over it, plus the metadata worth
-/// reading.
-///
-/// The image is read through the descriptor and handed to ImageIO as data, never
-/// as a URL: `UIImage(contentsOfFile:)` would open the path a second time, as
-/// `mobile`, which is exactly the open that fails for every interesting file on
-/// the device.
+/// 从已打开的描述符读取图片，负责缩放、动画和图像信息。
 final class ImagePageViewController: UIViewController {
     /// Where this page sits in its gallery; zero without one.
     let index: Int
@@ -20,36 +15,58 @@ final class ImagePageViewController: UIViewController {
     /// Nil until the file has been looked up, and for good if the lookup failed.
     /// The screen's file menu acts on this, so it stays off until it is known.
     private(set) var details: FileDetails?
+    private(set) var contentFormat: FileFormat?
     private(set) var metadata: [(String, String)] = []
+    var catalogImage: CGImage? {
+        guard !isFile, !metadata.isEmpty else { return nil }
+        return imageView.image?.cgImage
+    }
+
+    var isFile: Bool {
+        switch source {
+        case .opened, .path: true
+        case .rendered, .resource: false
+        }
+    }
     /// Once the page knows which file it shows, or that it cannot show one.
     var onSettled: ((ImagePageViewController) -> Void)?
 
     private enum Source {
-        /// The file the viewer container already opened; decoded before the
-        /// push, so the first image is on screen when the transition starts.
         case opened(DescriptorFile)
-        /// A neighbour, looked up and decoded off the main thread while the
-        /// user is still looking at the page beside it.
         case path(String)
+        case rendered(CGImage, size: CGSize)
+        case resource(size: CGSize, load: @MainActor () async -> CGImage?)
     }
 
     private let source: Source
     private var loadTask: Task<Void, Never>?
+    private var animation: RasterAnimation?
+    private var animationTask: Task<Void, Never>?
+    private var isVisible = false
     private let scrollView = UIScrollView()
     private let imageView = UIImageView()
 
-    init(index: Int, details: FileDetails, file: DescriptorFile) {
-        self.index = index
+    convenience init(index: Int, details: FileDetails, file: DescriptorFile) {
+        self.init(index: index, name: URL(fileURLWithPath: details.path).lastPathComponent, source: .opened(file))
         self.details = details
-        name = URL(fileURLWithPath: details.path).lastPathComponent
-        source = .opened(file)
-        super.init(nibName: nil, bundle: nil)
     }
 
-    init(index: Int, path: String) {
+    convenience init(index: Int, path: String) {
+        self.init(index: index, name: URL(fileURLWithPath: path).lastPathComponent, source: .path(path))
+    }
+
+    convenience init(index: Int, name: String, size: CGSize, image: CGImage) {
+        self.init(index: index, name: name, source: .rendered(image, size: size))
+    }
+
+    convenience init(index: Int, name: String, size: CGSize, load: @escaping @MainActor () async -> CGImage?) {
+        self.init(index: index, name: name, source: .resource(size: size, load: load))
+    }
+
+    private init(index: Int, name: String, source: Source) {
         self.index = index
-        name = URL(fileURLWithPath: path).lastPathComponent
-        source = .path(path)
+        self.name = name
+        self.source = source
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -58,7 +75,10 @@ final class ImagePageViewController: UIViewController {
         fatalError("init(coder:) is not used")
     }
 
-    deinit { loadTask?.cancel() }
+    deinit {
+        loadTask?.cancel()
+        animationTask?.cancel()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -92,6 +112,19 @@ final class ImagePageViewController: UIViewController {
         load()
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        isVisible = true
+        startAnimation()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        isVisible = false
+        animationTask?.cancel()
+        animationTask = nil
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard imageView.bounds.size != scrollView.bounds.size else { return }
@@ -108,89 +141,161 @@ final class ImagePageViewController: UIViewController {
 
     private func load() {
         switch source {
+        case let .rendered(image, size):
+            show(image, size: size)
+        case let .resource(size, load):
+            loadTask = Task { [weak self] in
+                defer { self?.loadTask = nil }
+                let image = await load()
+                guard let self, !Task.isCancelled else { return }
+                if let image {
+                    show(image, size: size)
+                } else {
+                    show(failure: ViewerFailure.readFailed(EINVAL))
+                }
+            }
         case let .opened(file):
             guard let details else { return }
-            do {
-                try show(Self.decode(file, details: details))
-            } catch {
-                show(failure: error)
-            }
+            loadFile(at: details.path, opened: file)
         case let .path(path):
-            loadTask = Task { [weak self] in
-                var found: FileDetails?
-                do {
-                    // Through the session, which retries a read the daemon's
-                    // idle exit dropped: a swipe after a pause must not show
-                    // "connection reset" for an image that is fine. The open
-                    // is read-only, so asking twice costs nothing.
+            loadFile(at: path)
+        }
+    }
+
+    func prepare() async {
+        loadViewIfNeeded()
+        guard let loadTask else { return }
+        await withTaskCancellationHandler {
+            await loadTask.value
+        } onCancel: {
+            loadTask.cancel()
+        }
+    }
+
+    func showThumbnailWhileLoading(_ image: UIImage) {
+        loadViewIfNeeded()
+        guard loadTask != nil, imageView.image == nil else { return }
+        imageView.image = image
+    }
+
+    private func loadFile(at path: String, opened: DescriptorFile? = nil) {
+        loadTask = Task { [weak self, details] in
+            defer { self?.loadTask = nil }
+            var found = details
+            do {
+                let file: DescriptorFile
+                if let opened {
+                    file = opened
+                } else {
                     let session = FileSession.shared
-                    let details = try await session.perform(retryOnDisconnect: true) { try await $0.details(of: path) }
-                    found = details
-                    let file = try await session.perform(retryOnDisconnect: true) {
+                    found = try await session.perform(retryOnDisconnect: true) { try await $0.details(of: path) }
+                    file = try await session.perform(retryOnDisconnect: true) {
                         try await DescriptorFile.open(path, link: $0)
                     }
-                    // A page swiped past before its decode finished is
-                    // released; its decode stops at the next check instead of
-                    // holding a whole file and a raster nobody will see.
-                    let worker = Task.detached(priority: .userInitiated) {
-                        try Self.decode(file, details: details)
-                    }
-                    let decoded = try await withTaskCancellationHandler {
-                        try await worker.value
-                    } onCancel: { worker.cancel() }
-                    guard let self, !Task.isCancelled else { return }
-                    self.details = details
-                    show(decoded)
-                } catch {
-                    guard let self, !Task.isCancelled else { return }
-                    details = found
-                    show(failure: error)
                 }
+                guard let found else { return }
+                let worker = Task.detached(priority: .userInitiated) {
+                    try Self.decode(file, details: found)
+                }
+                let decoded = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.details = found
+                contentFormat = decoded.format
+                show(decoded.image, metadata: decoded.metadata, animation: decoded.animation)
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.details = found
+                show(failure: error)
             }
         }
     }
 
-    /// Reads the whole file, decodes its first frame and describes it, then
-    /// closes the descriptor: the page keeps the raster, never the bytes.
+    private struct Decoded: Sendable {
+        let image: CGImage
+        let metadata: [(String, String)]
+        let animation: RasterAnimation?
+        let format: FileFormat
+    }
+
     private nonisolated static func decode(
         _ file: DescriptorFile,
         details: FileDetails,
-    ) throws -> (image: CGImage, metadata: [(String, String)]) {
-        defer { file.close() }
-        try Task.checkCancellation()
-        let data = try file.readAll(limit: ViewerLimits.inMemoryDocumentByteCount)
-        try Task.checkCancellation()
-        guard let raster = try ImagePreview.decode(data: data) else {
-            throw ViewerFailure.unsupportedContent(
-                String(localized: "This image format is not supported. Open it as Hex to see its contents."),
-            )
+    ) throws -> Decoded {
+        let data: Data
+        do {
+            defer { file.close() }
+            try Task.checkCancellation()
+            data = try file.readAll(limit: ViewerLimits.inMemoryDocumentByteCount)
         }
-        return (raster, describe(data, details: details))
+        try Task.checkCancellation()
+        if let raster = try ImagePreview.decode(data: data) {
+            let format = FileFormat.detect(head: data.prefix(FileFormat.detectionByteCount), name: "")
+            return Decoded(image: raster, metadata: describe(data, details: details), animation: RasterAnimation(data: data), format: format)
+        }
+        let unsupported = ViewerFailure.unsupportedContent(
+            String(localized: "This image format is not supported. Open it as Hex to see its contents."),
+        )
+        guard SVGImageRenderer.matches(name: details.path) else { throw unsupported }
+        let limit = SVGImageRenderer.maximumByteCount
+        guard data.count <= limit else {
+            throw FormatFailure.tooLarge(byteCount: Int64(data.count), limit: limit)
+        }
+        guard let result = try SVGImageRenderer.render(data) else { throw unsupported }
+        return Decoded(
+            image: result.image,
+            metadata: [
+                (String(localized: "Dimensions"), "\(Int(result.size.width)) × \(Int(result.size.height))"),
+                (String(localized: "Type"), "public.svg-image"),
+            ],
+            animation: nil,
+            format: .text,
+        )
     }
 
-    private func show(_ decoded: (image: CGImage, metadata: [(String, String)])) {
-        imageView.image = UIImage(cgImage: decoded.image)
+    private func show(_ image: CGImage, metadata: [(String, String)], animation: RasterAnimation? = nil) {
+        imageView.image = UIImage(cgImage: image)
         // Without a label the whole screen is one unnamed image. The file
         // name is what the title bar already says this is.
         imageView.isAccessibilityElement = true
         imageView.accessibilityLabel = name
         imageView.accessibilityTraits = .image
-        metadata = decoded.metadata
+        self.metadata = metadata
+        self.animation = animation
+        startAnimation()
         onSettled?(self)
     }
 
+    private func show(_ image: CGImage, size: CGSize) {
+        show(image, metadata: [
+            (String(localized: "Name"), name),
+            (String(localized: "Dimensions"), "\(Int(size.width)) × \(Int(size.height))"),
+        ])
+    }
+
+    private func startAnimation() {
+        guard isVisible, let animation, animationTask == nil else { return }
+        animationTask = Task { [weak imageView] in
+            var remainingPlays = animation.playCount
+            while remainingPlays != 0 {
+                for index in 0 ..< animation.frameCount {
+                    guard let frame = await animation.frame(at: index),
+                          !Task.isCancelled, let imageView
+                    else { return }
+                    imageView.image = UIImage(cgImage: frame.image)
+                    do { try await Task.sleep(nanoseconds: frame.durationNanoseconds) } catch { return }
+                }
+                remainingPlays = remainingPlays.map { $0 - 1 }
+            }
+        }
+    }
+
     private func show(failure: Error) {
-        let label = UILabel().then {
-            $0.text = FailureMessage.text(for: failure)
-            $0.numberOfLines = 0
-            $0.textAlignment = .center
-            $0.textColor = .secondaryLabel
-        }
-        view.addSubview(label)
-        label.snp.makeConstraints { make in
-            make.centerY.equalToSuperview()
-            make.leading.trailing.equalTo(view.readableContentGuide)
-        }
+        imageView.image = nil
+        showCenteredFailure(failure)
         onSettled?(self)
     }
 

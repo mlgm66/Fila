@@ -11,23 +11,25 @@ import UIKit
 /// quietly forgotten here. Every branch navigates, reveals or inspects; there
 /// is nothing to confirm because there is nothing destructive to confirm.
 extension RootSplitViewController {
+    static func hasExplicitDestination(_ url: URL) -> Bool {
+        if url.isFileURL { return true }
+        guard let link = FilaLink(url) else { return false }
+        return link != .activate
+    }
+
     /// Every URL a scene hands us — a cold launch through
     /// `connectionOptions.urlContexts`, a warm one through
     /// `scene(_:openURLContexts:)`.
     func follow(_ contexts: Set<UIOpenURLContext>) {
-        // A `file:` URL is not a link: it is a file the system already copied
-        // into this app's Inbox for *Copy to Fila*. One panel for the whole
-        // batch, and never through `FilaLink` — see `importFiles`.
-        let files = contexts.map(\.url).filter(\.isFileURL)
-        if !files.isEmpty {
-            importFiles(files)
-        }
-        for context in contexts where !context.url.isFileURL {
-            follow(context.url)
-        }
+        let files = contexts.filter { $0.url.isFileURL }
+        if !files.isEmpty { content.skipLaunchLocation() }
+        importFiles(files.filter { !$0.options.openInPlace }.map(\.url))
+        openFilesInPlace(files.filter { $0.options.openInPlace }.map(\.url))
+        for context in contexts where !context.url.isFileURL { follow(context.url) }
     }
 
     func follow(_ url: URL) {
+        if Self.hasExplicitDestination(url) { content.skipLaunchLocation() }
         // Deferred a turn rather than acted on inline: on a cold launch this is
         // called while the scene is still connecting, and the split view has
         // not finished laying itself out — a push or a present from inside that
@@ -45,6 +47,7 @@ extension RootSplitViewController {
                 return
             }
             await FileSession.shared.ready()
+            if self.content.navigation == nil { self.content.showInstalledTab() }
             self.follow(link)
         }
     }

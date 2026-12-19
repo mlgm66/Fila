@@ -2,6 +2,7 @@ import FilaLog
 import UIKit
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    private static var hasConnectedBrowserScene = false
     var window: UIWindow?
 
     func scene(
@@ -15,6 +16,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         // The session names the window's tabs: each window keeps its own
         // list, under the identifier iOS restores the window by.
         let root = RootSplitViewController(sessionIdentifier: session.persistentIdentifier)
+        let appliesLaunchLocation = !Self.hasConnectedBrowserScene
+            && !connectionOptions.urlContexts.contains(where: { RootSplitViewController.hasExplicitDestination($0.url) })
+        Self.hasConnectedBrowserScene = true
+        if !appliesLaunchLocation {
+            root.content.skipLaunchLocation()
+        }
         window.rootViewController = root
         window.makeKeyAndVisible()
         self.window = window
@@ -30,15 +37,18 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         shell?.follow(contexts)
     }
 
-    /// The tab's stack is written down on every push and pop; its scroll
-    /// position is not, because that would be a write per pixel. This is where
-    /// it gets caught — and it is the last moment before the app can be killed
-    /// without warning.
-    func sceneDidEnterBackground(_: UIScene) {
-        // The last moment before iOS may kill the app without warning, which is
-        // exactly what an operation "interrupted" on the next launch means.
-        FilaLog.info("scene backgrounded")
+    @available(iOS 27.0, *)
+    func supportedInterfaceOrientations(for _: UIWindowScene) -> UIInterfaceOrientationMask {
+        RootSplitViewController.orientationMask(for: window)
+    }
+
+    /// 在窗口退出活动状态时保存活动标签的滚动位置。
+    func sceneWillResignActive(_: UIScene) {
         shell?.rememberState()
+    }
+
+    func sceneDidEnterBackground(_: UIScene) {
+        FilaLog.info("scene backgrounded")
     }
 
     private var shell: RootSplitViewController? {

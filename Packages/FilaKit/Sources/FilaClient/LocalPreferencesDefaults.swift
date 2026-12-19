@@ -28,16 +28,19 @@ public final class LocalPreferencesDefaults: DefaultStorage {
     public typealias Value = LocalFilePreferences
 
     private let defaults: UserDefaults
+    private let containerKey: String?
+    private var unreadableContainerFavorites: Any?
     /// What the keys held when last read or written, per key group, so a
     /// save can leave untouched groups alone.
     private var known: LocalFilePreferences?
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(defaults: UserDefaults = .standard, containerKey: String? = nil) {
         self.defaults = defaults
+        self.containerKey = containerKey
     }
 
     public func load() throws -> LocalFilePreferences? {
-        let value = read()
+        let value = if let containerKey { try readContainer(containerKey) } else { read() }
         known = value
         return value
     }
@@ -77,20 +80,69 @@ public final class LocalPreferencesDefaults: DefaultStorage {
         )
         let order = (defaults.array(forKey: "presetOrder") as? [Int] ?? []).compactMap(LocalPreset.init(rawValue:))
         let hidden = Set((defaults.array(forKey: "hiddenPresets") as? [Int] ?? []).compactMap(LocalPreset.init(rawValue:)))
-        return LocalFilePreferences(
+        let aliasValues = defaults.dictionary(forKey: "favoriteAliases") as? [String: String] ?? [:]
+        let aliases = Dictionary(
+            aliasValues.sorted { $0.key < $1.key }.compactMap { raw, name in Self.path(raw).map { ($0, name) } },
+            uniquingKeysWith: { first, _ in first },
+        )
+        var preferences = LocalFilePreferences(
             files: files,
             presetOrder: order,
             hiddenPresets: hidden,
             favoritesInstallRoot: defaults.string(forKey: "favoritesInstallRoot"),
+            favoriteAliases: aliases,
         )
+        if let record = defaults.object(forKey: "filesFavorites") {
+            preferences.filesFavorites = (record as? Data).flatMap { try? JSONDecoder().decode(FilesFavorites.self, from: $0) }
+            preferences.hasUnreadableFilesFavorites = preferences.filesFavorites == nil
+        }
+        return preferences
+    }
+
+    private func readContainer(_ key: String) throws -> LocalFilePreferences? {
+        unreadableContainerFavorites = nil
+        guard let data = defaults.data(forKey: key) else { return nil }
+        let decoder = JSONDecoder()
+        do {
+            return try decoder.decode(LocalFilePreferences.self, from: data)
+        } catch {
+            guard var payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let unreadable = payload.removeValue(forKey: "filesFavorites")
+            else { throw error }
+            let ordinary = try JSONSerialization.data(withJSONObject: payload)
+            var preferences = try decoder.decode(LocalFilePreferences.self, from: ordinary)
+            unreadableContainerFavorites = unreadable
+            preferences.hasUnreadableFilesFavorites = true
+            return preferences
+        }
     }
 
     public func save(_ value: LocalFilePreferences) throws {
+        if let containerKey {
+            let data = try JSONEncoder().encode(value)
+            if value.hasUnreadableFilesFavorites, let unreadableContainerFavorites,
+               var payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            {
+                payload["filesFavorites"] = unreadableContainerFavorites
+                try defaults.set(JSONSerialization.data(withJSONObject: payload), forKey: containerKey)
+            } else {
+                defaults.set(data, forKey: containerKey)
+                unreadableContainerFavorites = nil
+            }
+            known = value
+            return
+        }
         let files = value.files
         let was = known
         func changed(_ keyPath: KeyPath<LocalFilePreferences, some Equatable>) -> Bool {
             guard let was else { return true }
             return was[keyPath: keyPath] != value[keyPath: keyPath]
+        }
+        if !value.hasUnreadableFilesFavorites,
+           changed(\.filesFavorites) || was?.hasUnreadableFilesFavorites == true
+        {
+            let data = try value.filesFavorites.map { try JSONEncoder().encode($0) }
+            defaults.set(data, forKey: "filesFavorites")
         }
         if changed(\.files.favorites) {
             if let favorites = files.favorites {
@@ -98,6 +150,9 @@ public final class LocalPreferencesDefaults: DefaultStorage {
             } else {
                 defaults.removeObject(forKey: "favorites")
             }
+        }
+        if changed(\.favoriteAliases) {
+            defaults.set(Dictionary(uniqueKeysWithValues: value.favoriteAliases.map { (Self.absolute($0.key), $0.value) }), forKey: "favoriteAliases")
         }
         if changed(\.files.recents) {
             defaults.set(files.recents.map { Self.absolute($0.path) }, forKey: "recents")

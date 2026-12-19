@@ -4,11 +4,7 @@ import SnapKit
 import Then
 import UIKit
 
-/// Running tasks expose their progress; settled tasks become compact receipts.
-///
-/// A receipt and nothing else: no control sits on a row here. Cancel belongs to
-/// the progress card the job is already showing, and a row in a scrolling list
-/// of past results is not where a destructive inverse should be one tap away.
+/// 进行中的任务可点开进度或冲突；已完成的任务显示结果。
 final class TransferCell: UICollectionViewListCell {
     private let symbolView = UIImageView()
     private let titleLabel = UILabel()
@@ -124,11 +120,18 @@ final class TransferCell: UICollectionViewListCell {
             }
             amountLabel.text = Self.workingAmount(progress)
 
+        case .waitingForConflict:
+            progressStack.isHidden = true
+            setDetail(String(localized: "Waiting for a Decision"), color: .systemOrange)
+
         case let .finished(failure):
             if let real = operation.failure {
                 setDetail(FailureText.summary(for: real), color: .systemRed)
             } else if failure.code == .cancelled {
                 titleLabel.text = String(localized: "Cancelled")
+            } else if !failure.recoveryPaths.isEmpty {
+                let names = failure.recoveryPaths.map { ($0 as NSString).lastPathComponent }
+                setDetail(FailureMessage.backupLocations(names), color: .secondaryLabel)
             }
 
         case .interrupted:
@@ -138,13 +141,13 @@ final class TransferCell: UICollectionViewListCell {
             )
         }
 
-        // One element: the whole row is one sentence, and nothing on it is a
-        // control VoiceOver would have to reach past it.
-        titleLabel.superview?.isAccessibilityElement = true
-        titleLabel.superview?.accessibilityLabel = [
+        isAccessibilityElement = true
+        accessibilityIdentifier = "fila.task." + operation.id.uuidString
+        accessibilityTraits = operation.isRunning && operation.kind.canReopen ? .button : .staticText
+        accessibilityLabel = [
             titleLabel.text, operation.subtitle, detailLabel.text,
-            operation.isRunning ? amountLabel.text : nil,
-            operation.isRunning ? percentageLabel.text : nil,
+            progressStack.isHidden ? nil : amountLabel.text,
+            progressStack.isHidden ? nil : percentageLabel.text,
         ].compactMap(\.self).filter { !$0.isEmpty }.joined(separator: ", ")
     }
 

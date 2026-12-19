@@ -42,16 +42,21 @@ public final class DescriptorAsset {
     public init(descriptor: Int32, name: String) {
         var status = stat()
         let byteCount = fstat(descriptor, &status) == 0 ? Int64(status.st_size) : 0
+        let contentType = Self.contentType(descriptor: descriptor, name: name)
         reader = DescriptorResourceLoader(
             descriptor: descriptor,
             byteCount: byteCount,
-            contentType: DescriptorAsset.contentType(descriptor: descriptor, name: name),
+            contentType: contentType,
         )
 
         var components = URLComponents()
         components.scheme = DescriptorResourceLoader.scheme
         components.host = "descriptor"
         components.path = "/" + String(descriptor)
+        // CAF 解码器还需要从资源 URL 的扩展名识别容器。
+        if contentType == AVFileType.caf.rawValue {
+            components.path += ".caf"
+        }
         asset = AVURLAsset(url: components.url!)
         // The loader is held weakly here, which is why this class owns it.
         asset.resourceLoader.setDelegate(reader, queue: DescriptorResourceLoader.queue)
@@ -88,19 +93,19 @@ public final class DescriptorAsset {
         return image
     }
 
-    /// The UTI AVFoundation is told the bytes are, by extension first and by the
-    /// container's own signature second — same order, and for the same reason,
-    /// as `FileFormat.detect`: half the interesting files on a jailbroken
-    /// filesystem have no extension.
+    /// CAF 文件头优先，其余媒体由扩展名或容器签名识别。
     private static func contentType(descriptor: Int32, name: String) -> String {
+        var head = [UInt8](repeating: 0, count: 16)
+        let got = head.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, $0.count, 0) }
+        if got >= 8, FileFormat.hasCAFHeader(Data(head.prefix(got))) {
+            return AVFileType.caf.rawValue
+        }
         let suffix = (name as NSString).pathExtension
         if !suffix.isEmpty, let type = UTType(filenameExtension: suffix),
            type.conforms(to: .audiovisualContent)
         {
             return type.identifier
         }
-        var head = [UInt8](repeating: 0, count: 16)
-        let got = head.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, 16, 0) }
         guard got >= 12 else { return UTType.audiovisualContent.identifier }
         // ISO base media: "ftyp" at offset 4, brand at 8. `qt  ` is a QuickTime
         // movie and everything else in practice is MP4-family.
@@ -120,9 +125,6 @@ public final class DescriptorAsset {
         }
         if Array(head[0 ..< 4]) == Array("FORM".utf8) {
             return UTType.aiff.identifier
-        }
-        if Array(head[0 ..< 4]) == Array("caff".utf8) {
-            return "com.apple.coreaudio-format"
         }
         return UTType.audiovisualContent.identifier
     }

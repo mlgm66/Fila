@@ -23,35 +23,34 @@ import UIKit
 /// original destroys a file the user may have no copy of.
 enum AtomicSave {
     static func write(_ data: Data, to path: String, link: any LocalFileAccess) async throws {
-        let directory = (path as NSString).deletingLastPathComponent
-        let temporary = (directory as NSString)
-            .appendingPathComponent(".fila-tmp-\(UUID().uuidString)")
-
-        let file = try await DescriptorFile.open(
-            temporary,
-            flags: O_CREAT | O_EXCL | O_WRONLY,
-            mode: 0o600,
-            link: link,
-        )
-        do {
+        try await withTemporaryFile(beside: path, link: link, flags: O_WRONLY) { temporary, file in
             try file.write(data)
             file.close()
-        } catch {
-            file.close()
-            await FileSession.shared.discardTemporary(temporary)
-            throw error
-        }
-
-        do {
             try await link.replaceItem(at: path, withTemporary: temporary)
-        } catch {
-            await FileSession.shared.discardTemporary(temporary)
-            throw error
         }
         // Every write an editor in this app makes, in the one place they all
         // go through. The byte count, never a byte: a save that "did nothing"
         // and a save of an empty document look identical from the outside.
         FilaLog.info("saved \(data.count) bytes to \(path)")
+    }
+
+    static func withTemporaryFile<T>(
+        beside path: String,
+        link: any LocalFileAccess,
+        flags: Int32 = O_RDWR,
+        discardOnFailure: (Error) -> Bool = { _ in true },
+        publish: (_ path: String, _ file: DescriptorFile) async throws -> T,
+    ) async throws -> T {
+        let directory = (path as NSString).deletingLastPathComponent
+        let temporary = (directory as NSString).appendingPathComponent(".fila-tmp-\(UUID().uuidString)")
+        let file = try await DescriptorFile.open(temporary, flags: flags | O_CREAT | O_EXCL, mode: 0o600, link: link)
+        do {
+            return try await publish(temporary, file)
+        } catch {
+            file.close()
+            if discardOnFailure(error) { await FileSession.shared.discardTemporary(temporary) }
+            throw error
+        }
     }
 
     /// The file a save to `path` has to replace: `path` itself, or — when it
@@ -101,12 +100,12 @@ enum AtomicSave {
         let target = try await Self.target(of: path, link: link)
         if let loaded, FileIdentity(target.node) != loaded {
             let replace = await CardQuestion.ask(whenGone: false, from: presenter) { reply in
-                AlertViewController(
+                FilaAlertViewController(
                     title: String.LocalizationValue("File Changed on Disk"),
                     message: String.LocalizationValue("This file was changed after you opened it. Saving replaces those changes with yours."),
                 ) { context in
-                    context.addAction(title: String.LocalizationValue("Cancel")) { reply(context, false) }
-                    context.addAction(title: String.LocalizationValue("Replace"), attribute: .accent) { reply(context, true) }
+                    context.addAction(title: String.LocalizationValue("Cancel"), role: .cancel) { reply(context, false) }
+                    context.addAction(title: String.LocalizationValue("Replace"), role: .normal) { reply(context, true) }
                 }
             }
             guard replace else { return .kept }

@@ -80,6 +80,43 @@ enum SidebarLocation {
         case catalog(BackendRoot)
     }
 
+    @MainActor static var offeredPresets: [LocalPreset] {
+        let local = FileSession.shared.local
+        return local.orderedPresets.filter { preset in
+            switch preset {
+            case .applications: BackendComposition.registry.backend(.applications) != nil
+            case .music: BackendComposition.registry.backend(.musicLibrary) != nil
+            default: local.offersPreset(preset)
+            }
+        }
+    }
+
+    @MainActor static func name(of preset: LocalPreset) -> String {
+        switch preset {
+        case .root: FileSession.shared.hello?.backend == .local(reach: .container) ? String(localized: "Home") : String(localized: "Root")
+        case .bootstrap: String(localized: "Bootstrap")
+        case .applications: String(localized: "Applications")
+        case .mobile: String(localized: "Mobile")
+        case .pictures: String(localized: "Pictures")
+        case .music: String(localized: "Music")
+        case .inbox: String(localized: "Inbox")
+        case .trash: String(localized: "Trash")
+        }
+    }
+
+    @MainActor static func image(for preset: LocalPreset) -> UIImage? {
+        switch preset {
+        case .root: FilePresentation.image(for: .artwork("drive-internal"))
+        case .bootstrap: FilePresentation.image(for: .artwork("bootstrap"))
+        case .mobile: FilePresentation.image(for: .artwork("home"))
+        case .pictures: FilePresentation.image(for: .artwork("pictures"))
+        case .inbox: FilePresentation.image(for: .artwork("inbox"))
+        case .trash: FilePresentation.image(for: .artwork("trash"))
+        case .applications: BackendComposition.registry.backend(.applications).map { image(for: $0.root) } ?? nil
+        case .music: BackendComposition.registry.backend(.musicLibrary).map { image(for: $0.root) } ?? nil
+        }
+    }
+
     @MainActor static var orderedDestinations: [Destination] {
         let session = FileSession.shared
         let local = session.local

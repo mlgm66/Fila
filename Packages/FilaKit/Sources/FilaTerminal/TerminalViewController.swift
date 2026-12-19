@@ -65,7 +65,6 @@
                         self?.endSession()
                     }])
                 },
-                settingsMenuElement,
             ]))]
         }
 

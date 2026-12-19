@@ -36,12 +36,20 @@ public enum DescriptorIO {
         return data
     }
 
-    public static func copyAndClose(_ descriptor: Int32, to url: URL, isCancelled: () -> Bool) throws {
+    public static func copyAndClose(
+        _ descriptor: Int32,
+        to url: URL,
+        limit: Int64? = nil,
+        isCancelled: () -> Bool,
+    ) throws {
         defer { close(descriptor) }
         var original = stat()
         guard fstat(descriptor, &original) == 0 else { throw FilaFailure(errno: errno) }
         guard original.st_mode & S_IFMT == S_IFREG, original.st_size >= 0 else {
             throw FilaFailure(errno: EINVAL)
+        }
+        if let limit, original.st_size > limit {
+            throw FilaFailure(errno: EFBIG, path: url.path)
         }
         try StorageSpace.requireAvailable(Int64(original.st_size), at: url.deletingLastPathComponent().path)
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {

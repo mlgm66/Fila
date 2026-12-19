@@ -218,12 +218,12 @@ input[type='checkbox'] {
   padding: 8px 12px;
   margin-bottom: 12px;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
+  border-inline-start: 3px solid var(--accent);
   border-radius: var(--radius);
   background: var(--subtle);
 }
 .notice.error {
-  border-left-color: var(--danger);
+  border-inline-start-color: var(--danger);
 }
 .notice span {
   flex: 1;
@@ -247,10 +247,10 @@ input[type='checkbox'] {
   position: relative;
 }
 thead th:first-child {
-  border-top-left-radius: var(--radius);
+  border-start-start-radius: var(--radius);
 }
 thead th:last-child {
-  border-top-right-radius: var(--radius);
+  border-start-end-radius: var(--radius);
 }
 tbody.loading {
   opacity: 0.45;
@@ -304,7 +304,7 @@ th,
 td {
   padding: 0 12px;
   height: 40px;
-  text-align: left;
+  text-align: start;
   border-bottom: 1px solid var(--border);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -327,11 +327,11 @@ tbody tr.selected {
 }
 .col-check {
   width: 40px;
-  padding-right: 0;
+  padding-inline-end: 0;
 }
 .col-size {
   width: 96px;
-  text-align: right;
+  text-align: end;
 }
 .col-date {
   width: 180px;
@@ -369,7 +369,7 @@ tbody tr.selected {
   border: 0;
   padding: 0;
   cursor: pointer;
-  text-align: left;
+  text-align: start;
 }
 .name a:hover,
 .name button:hover {
@@ -397,7 +397,7 @@ tbody tr.selected {
 }
 .bulk .count {
   color: var(--text);
-  margin-right: 4px;
+  margin-inline-end: 4px;
 }
 .bulk .btn {
   height: 26px;
@@ -433,7 +433,7 @@ tbody tr.selected {
 }
 .menu {
   position: absolute;
-  right: 0;
+  inset-inline-end: 0;
   top: 100%;
   z-index: 10;
   min-width: 140px;
@@ -444,7 +444,7 @@ tbody tr.selected {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
   display: flex;
   flex-direction: column;
-  text-align: left;
+  text-align: start;
 }
 .menu a,
 .menu button {
@@ -454,7 +454,7 @@ tbody tr.selected {
   border: 0;
   border-radius: 3px;
   background: none;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 .menu a:hover,
@@ -563,7 +563,7 @@ tbody tr.selected {
   border: 0;
   border-radius: 3px;
   background: none;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 .picker-list button:hover {

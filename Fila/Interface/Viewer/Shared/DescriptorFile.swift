@@ -22,6 +22,7 @@ final class DescriptorFile {
     /// The file this descriptor reached, as it was at open: what an editor
     /// compares with what is there when it saves.
     let identity: FileIdentity
+    let version: FileVersion
 
     private let descriptor: Int32
     private var isClosed = false
@@ -39,6 +40,7 @@ final class DescriptorFile {
         }
         self.descriptor = descriptor
         byteCount = Int64(status.st_size)
+        version = FileVersion(status)
         identity = FileIdentity(
             inode: UInt64(status.st_ino),
             size: Int64(status.st_size),

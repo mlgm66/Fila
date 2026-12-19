@@ -536,6 +536,24 @@ struct TerminalLaunchTests {
     }
 
     @Test
+    func `persisted navigation recognises the system var alias only inside RootHide`() {
+        let parent = "/private/var/containers/Bundle/Application/"
+        let root = parent + ".jbroot-A0F2C7E39D6B51BA"
+        let layout = BootstrapLayout(kind: .roothide(jbroot: root))
+        let path = "/var/containers/Bundle/Application/.jbroot-A0F2C7E39D6B51BA/var/mobile/Documents"
+        let stored = layout.storedNavigationPath(path)
+        #expect(stored == "jbroot:/var/mobile/Documents")
+        #expect(layout.restoredNavigationPath(stored) == root + "/var/mobile/Documents")
+        let legacy = "/var/containers/Bundle/Application/.jbroot-C573DEE46BB06631/var/mobile/Documents"
+        #expect(layout.restoredNavigationPath(legacy) == root + "/var/mobile/Documents")
+
+        let rootless = BootstrapLayout(kind: .rootless(prefix: "/var/jb"))
+        #expect(rootless.storedNavigationPath("/var/jb/etc") == "/var/jb/etc")
+        #expect(rootless.restoredNavigationPath(legacy) == legacy)
+        #expect(rootless.restoredNavigationPath(stored) == nil)
+    }
+
+    @Test
     func `a package falls back to direct dpkg when the account has no supported runnable shell`() throws {
         // A jbroot with a dpkg in it, and a package outside it — the common
         // case, a download in `/var/mobile`. The kernel gets the jbroot

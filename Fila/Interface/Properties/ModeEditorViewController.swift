@@ -143,17 +143,11 @@ final class ModeEditorViewController: TabContentViewController {
             cell.contentConfiguration = content
             cell.selectionStyle = .none
 
-            let toggle = UISwitch()
-            toggle.isOn = mode & bit.mask != 0
-            toggle.accessibilityLabel = bit.label
-            toggle.addAction(UIAction { [weak self, weak toggle] _ in
-                guard let self, let toggle else { return }
-                mode = toggle.isOn ? mode | bit.mask : mode & ~bit.mask
-                // Only the summary row moves; reconfiguring the whole table
-                // would drop the switch the finger is still on.
+            cell.accessoryView = UISwitch.filaToggle(isOn: mode & bit.mask != 0, label: bit.label) { [weak self] isOn in
+                guard let self else { return }
+                mode = isOn ? mode | bit.mask : mode & ~bit.mask
                 refresh([.octal])
-            }, for: .valueChanged)
-            cell.accessoryView = toggle
+            }
             return cell
         }
         dataSource.header = { section in
@@ -199,7 +193,7 @@ final class ModeEditorViewController: TabContentViewController {
             // Every switch as well as the summary: an octal typed in here can
             // change any of the twelve bits.
             refresh(dataSource.snapshot().itemIdentifiers)
-        }
+        }.withFilledAlertButtons()
         present(alert, animated: true)
     }
 }

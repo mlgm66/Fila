@@ -55,7 +55,7 @@ public struct DescriptorReader: Sendable {
     public func read(at offset: Int64, count: Int) throws -> Data {
         let data = try readUpTo(at: offset, count: count)
         guard data.count == count else {
-            throw FormatFailure.damaged("it is truncated")
+            throw FormatFailure.damaged(.truncated)
         }
         return data
     }
@@ -115,7 +115,7 @@ extension Data {
     private func load<T: FixedWidthInteger>(at offset: Int) throws -> T {
         let size = MemoryLayout<T>.size
         guard offset >= 0, offset <= count - size else {
-            throw FormatFailure.damaged("it is truncated")
+            throw FormatFailure.damaged(.truncated)
         }
         var value = T.zero
         _ = Swift.withUnsafeMutableBytes(of: &value) { destination in
@@ -130,7 +130,7 @@ extension Data {
     /// appear in the listing.
     func string(at offset: Int, count length: Int) throws -> String {
         guard offset >= 0, offset <= count - length else {
-            throw FormatFailure.damaged("a name inside it is truncated")
+            throw FormatFailure.damaged(.truncatedName)
         }
         return String(decoding: self[(startIndex + offset)...].prefix(length).prefix(while: { $0 != 0 }), as: UTF8.self)
     }

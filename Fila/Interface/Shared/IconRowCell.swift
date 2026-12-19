@@ -8,8 +8,7 @@ import UIKit
 /// A shared fixed-icon row for files, sidebar destinations and applications.
 ///
 /// The image always owns a 30pt square, independent of artwork or Dynamic Type.
-/// File rows can also put their size in a separate right-aligned column.
-final class IconRowCell: UICollectionViewListCell {
+class IconRowCell: UICollectionViewListCell {
     /// The type icon, and the seam a thumbnail arrives through.
     ///
     /// `configure` resets it before the caller installs any cached thumbnail.
@@ -34,10 +33,11 @@ final class IconRowCell: UICollectionViewListCell {
 
     private let nameLabel = UILabel()
     private let detailLabel = UILabel()
-    private let sizeLabel = UILabel()
-    private let textStack = UIStackView()
-    private let rowStack = UIStackView()
-    private var stacksSize = false
+    private var contentLeading: Constraint?
+    private var contentTrailing: Constraint?
+    private var baseAccessibilityLabel = ""
+    private var appliedTags: [FileTagValue] = []
+    private var dots: TagDotsView?
 
     /// Identifies the artwork load in flight, so a cell reused mid-fetch never
     /// ends up showing the previous row's app.
@@ -118,36 +118,21 @@ final class IconRowCell: UICollectionViewListCell {
             $0.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
 
-        for label in [detailLabel, sizeLabel] {
-            label.font = .preferredFont(forTextStyle: .footnote)
-            label.adjustsFontForContentSizeCategory = true
-            label.textColor = .secondaryLabel
-        }
         detailLabel.do {
+            $0.font = .preferredFont(forTextStyle: .footnote)
+            $0.adjustsFontForContentSizeCategory = true
+            $0.textColor = .secondaryLabel
             $0.lineBreakMode = .byTruncatingMiddle
             $0.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
-        sizeLabel.do {
-            $0.textAlignment = .right
-            // The name gives way, the size never does: a size that ellipsises is
-            // not a size, and it is one short word beside a name that may be sixty
-            // characters long.
-            $0.setContentCompressionResistancePriority(.required, for: .horizontal)
-            $0.setContentHuggingPriority(.required, for: .horizontal)
-        }
 
-        textStack.do {
-            $0.addArrangedSubview(nameLabel)
-            $0.addArrangedSubview(detailLabel)
+        let textStack = UIStackView(arrangedSubviews: [nameLabel, detailLabel]).then {
             $0.axis = .vertical
             $0.spacing = 1
             $0.alignment = .leading
         }
 
-        rowStack.do {
-            $0.addArrangedSubview(iconView)
-            $0.addArrangedSubview(textStack)
-            $0.addArrangedSubview(sizeLabel)
+        let rowStack = UIStackView(arrangedSubviews: [iconView, textStack]).then {
             $0.axis = .horizontal
             $0.alignment = .center
             $0.spacing = FilaUI.Spacing.medium
@@ -179,21 +164,22 @@ final class IconRowCell: UICollectionViewListCell {
             make.trailing.bottom.equalTo(iconView)
         }
         rowStack.snp.makeConstraints { make in
-            make.edges.equalTo(contentView.layoutMarginsGuide)
+            make.top.bottom.equalTo(contentView.layoutMarginsGuide)
+            contentLeading = make.leading.equalTo(contentView.layoutMarginsGuide).constraint
+            contentTrailing = make.trailing.equalTo(contentView.layoutMarginsGuide).constraint
         }
         // Without this the separator starts under the icon, because a cell
         // with a custom content view has nothing else to measure from.
         separatorLayoutGuide.snp.makeConstraints { make in
             make.leading.equalTo(nameLabel)
         }
-        // One element: the row is one sentence — name, then what the second
-        // line and the size column say — and `configure` writes it. Without
-        // this the sentence is walked past and each label is a stop of its
-        // own, the size read twice over once it joins the sentence. The
-        // Properties accessory goes under this too, so `showProperties`
-        // hands that button back as a custom action.
         isAccessibilityElement = true
         accessibilityTraits = .button
+    }
+
+    func setHorizontalContentInsets(leading: CGFloat, trailing: CGFloat) {
+        contentLeading?.update(inset: leading)
+        contentTrailing?.update(inset: trailing)
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -201,22 +187,10 @@ final class IconRowCell: UICollectionViewListCell {
         applyContentSizeCategory()
     }
 
-    /// At the accessibility text sizes a name and a size no longer fit side
-    /// by side: the required size column took the width and the name was
-    /// left a few letters. There the size goes under the name, and the name
-    /// and its detail wrap instead of truncating.
     private func applyContentSizeCategory() {
-        let stacks = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
-        nameLabel.numberOfLines = stacks ? 0 : 1
-        detailLabel.numberOfLines = stacks ? 0 : 1
-        guard stacks != stacksSize else { return }
-        stacksSize = stacks
-        if stacks {
-            textStack.addArrangedSubview(sizeLabel)
-        } else {
-            rowStack.addArrangedSubview(sizeLabel)
-        }
-        sizeLabel.textAlignment = stacks ? .natural : .right
+        let lines = traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? 0 : 1
+        nameLabel.numberOfLines = lines
+        detailLabel.numberOfLines = lines
     }
 
     // MARK: - Content
@@ -246,8 +220,6 @@ final class IconRowCell: UICollectionViewListCell {
         }
         detailLabel.text = detail
         detailLabel.isHidden = detail?.isEmpty != false
-        sizeLabel.text = nil
-        sizeLabel.isHidden = true
         iconView.showIcon(image)
         iconView.tintColor = tintColor
         iconView.alpha = 1
@@ -258,42 +230,31 @@ final class IconRowCell: UICollectionViewListCell {
         thumbnailTask?.cancel()
         iconToken = UUID()
         accessories = [.disclosureIndicator()]
+        appliedTags = []
+        dots = nil
         // The accessories are rebuilt here, so the actions that stand in for
         // them go too: a reused cell must not keep the previous row's.
         accessibilityCustomActions = nil
-        accessibilityLabel = [name, detail].compactMap(\.self).joined(separator: ", ")
+        baseAccessibilityLabel = [name, detail].compactMap(\.self).joined(separator: ", ")
+        accessibilityLabel = baseAccessibilityLabel
     }
 
-    func showProperties(action: @escaping () -> Void) {
-        let title = String(localized: "Properties")
-        let button = UIButton(type: .infoLight).then {
-            $0.accessibilityLabel = title
-            $0.addAction(UIAction { _ in action() }, for: .touchUpInside)
+    func setFileTags(_ tags: [FileTagValue]) {
+        guard tags != appliedTags else { return }
+        appliedTags = tags
+        if let dots { accessories.removeAll { $0.accessoryType == .customView(dots) } }
+        dots = nil
+        accessibilityLabel = ([baseAccessibilityLabel] + tags.map(\.name)).joined(separator: ", ")
+        if !tags.isEmpty {
+            let marker = TagDotsView(tags)
+            marker.layoutIfNeeded()
+            marker.frame.size = marker.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+            let accessory = UICellAccessory.customView(configuration: .init(
+                customView: marker, placement: .trailing(), reservedLayoutWidth: .actual, maintainsFixedSize: true,
+            ))
+            accessories.insert(accessory, at: 0)
+            dots = marker
         }
-        // UIKit positions the accessory container itself; constraints belong
-        // inside it, where they also establish the button's 44-point target.
-        let container = UIView()
-        container.addSubview(button)
-        button.snp.makeConstraints {
-            $0.edges.equalToSuperview()
-            $0.size.equalTo(FilaUI.minimumTapTarget)
-        }
-        let info = UICellAccessory.customView(configuration: .init(
-            customView: container,
-            placement: .trailing(displayed: .whenNotEditing, at: { _ in 0 }),
-            reservedLayoutWidth: .custom(FilaUI.minimumTapTarget),
-        ))
-        accessories.insert(info, at: 1)
-        // The row is a single accessibility element, so nothing inside it can
-        // be focused: the button would be unreachable. The rotor carries it
-        // instead, which is also the only way to reach it under Switch
-        // Control on a row that is otherwise one target.
-        accessibilityCustomActions = [
-            UIAccessibilityCustomAction(name: title) { _ in
-                action()
-                return true
-            },
-        ]
     }
 
     func showFavoriteBadge() {
@@ -358,11 +319,7 @@ final class IconRowCell: UICollectionViewListCell {
             image: image,
             nameColor: presentation == nil ? .label : .systemBrown,
         )
-        // File rows are always two lines, so a zero-mtime file neither shrinks
-        // its row nor shifts the size column.
         detailLabel.isHidden = false
-        sizeLabel.text = FilePresentation.sizeLabel(for: node)
-        sizeLabel.isHidden = sizeLabel.text?.isEmpty != false
         linkBadge.isHidden = node.kind != .symbolicLink
         if let presentation {
             let isApplication = URL(fileURLWithPath: node.name).pathExtension.lowercased() == "app"
@@ -383,22 +340,20 @@ final class IconRowCell: UICollectionViewListCell {
         accessibilityLabel = [
             name,
             node.kind == .symbolicLink ? String(localized: "Symbolic Link") : nil,
-            sizeLabel.text,
             detail,
         ]
         .compactMap(\.self)
         .filter { !$0.isEmpty }
         .joined(separator: ", ")
+        baseAccessibilityLabel = accessibilityLabel ?? ""
     }
 
-    /// The second line: where a link points, or when the item last changed.
-    ///
-    /// A symlink's target displaces its date because the target is the answer
-    /// to the question a link raises, and the row has one line to give.
     private static func detail(for node: FileNode) -> String {
         if node.kind == .symbolicLink, let link = node.link {
             return "→ " + link.target
         }
-        return FilePresentation.dateLabel(node.modified)
+        return [FilePresentation.dateLabel(node.modified), FilePresentation.sizeLabel(for: node)]
+            .filter { !$0.isEmpty }
+            .joined(separator: " - ")
     }
 }

@@ -10,6 +10,43 @@ struct AtomicReplaceTests {
     let operations = FileOperations(bootstrapRoot: "")
 
     @Test
+    func `A checked replacement keeps the exact displaced file and preserves earlier backups`() throws {
+        let target = scratch.file("file.bin", contents: "original", mode: 0o640)
+        let alreadyBackedUp = scratch.file("file.bin.bak", contents: "earlier")
+        let temporary = scratch.file(".fila-tmp-save", contents: "edited")
+        let original = try #require(metadata(of: target))
+        let version = FileVersion(original)
+        #expect(FileVersion(decoding: version.encoded()) == version)
+        let saved = try #require(try operations.replaceItem(
+            at: target, withTemporary: temporary, keepingBackupOf: version,
+        ))
+        #expect(saved.systemError == 0)
+        #expect((saved.preservedPath as NSString).lastPathComponent == "file.bin.2.bak")
+        let backupStatus = try #require(metadata(of: saved.preservedPath))
+        #expect(backupStatus.st_ino == original.st_ino)
+        #expect(try String(contentsOfFile: saved.preservedPath, encoding: .utf8) == "original")
+        #expect(try String(contentsOfFile: target, encoding: .utf8) == "edited")
+        #expect(permissions(of: target) == 0o640)
+        #expect(try String(contentsOfFile: alreadyBackedUp, encoding: .utf8) == "earlier")
+        #expect(!exists(temporary))
+    }
+
+    @Test
+    func `A checked replacement refuses a newer version written in place`() throws {
+        let target = scratch.file("file.bin", contents: "old")
+        let version = FileVersion(try #require(metadata(of: target)))
+        try Data("new".utf8).write(to: URL(fileURLWithPath: target))
+        let temporary = scratch.file(".fila-tmp-save", contents: "edited")
+        let failure = #expect(throws: FilaFailure.self) {
+            try operations.replaceItem(at: target, withTemporary: temporary, keepingBackupOf: version)
+        }
+        #expect(failure?.systemError == ESTALE)
+        #expect(try String(contentsOfFile: target, encoding: .utf8) == "new")
+        #expect(try String(contentsOfFile: temporary, encoding: .utf8) == "edited")
+        #expect(!exists(scratch.path("file.bin.bak")))
+    }
+
+    @Test
     func `The original's metadata survives the swap`() throws {
         let target = scratch.file("config.plist", contents: "old", mode: 0o640)
         setExtendedAttribute("wiki.qaq.fila.test", to: "kept", at: target)

@@ -9,20 +9,9 @@ import Foundation
 /// Thumbnails for a file list, generated in this process from a descriptor the
 /// daemon opened.
 ///
-/// **No helper process, and nothing is spawned.** The obvious shape for this is
-/// a uid-501 helper reading QuickLook previews, and the isolation it would buy
-/// is real — but it buys nothing *here*, because none of these three generators
-/// needs a path or a privilege:
+/// 位图、SVG、PDF 和视频通过描述符生成缩略图。
 ///
-/// - images go through ImageIO over a `CGDataProvider` on the descriptor,
-/// - PDFs through Core Graphics over the same provider,
-/// - video through `AVAssetImageGenerator` over the same resource loader that
-///   plays the file.
-///
-/// The app already holds the bytes; drawing a 160-point square out of them is
-/// arithmetic, not authority.
-///
-/// `QLThumbnailGenerator` draws what those three cannot — a text page, an
+/// `QLThumbnailGenerator` draws other types — a text page, an
 /// office document, a font — but it only takes a file URL and reads it in its
 /// own process, as this app. Measured on the device, a path the app cannot read
 /// is not a failure there but a blank page. So `quickLookThumbnail` hands it
@@ -334,9 +323,21 @@ public actor ThumbnailService {
         guard declared == detected else { return nil }
         switch detected {
         case .image:
-            return try await Task.detached(priority: .utility) {
-                try DescriptorImage.thumbnail(descriptor: descriptor, byteCount: byteCount, maxPixelSize: maxPixelSize)
-            }.value.map { ($0, .center) }
+            let worker = Task.detached(priority: .utility) { () async throws -> CGImage? in
+                if let image = try DescriptorImage.thumbnail(
+                    descriptor: descriptor, byteCount: byteCount, maxPixelSize: maxPixelSize,
+                ) {
+                    return image
+                }
+                guard SVGImageRenderer.matches(name: name),
+                      let svg = try SVGImageRenderer.read(descriptor: descriptor, byteCount: byteCount)
+                else { return nil }
+                return try SVGImageRenderer.render(svg, maxPixelSize: maxPixelSize)?.image
+            }
+            let image = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: { worker.cancel() }
+            return image.map { ($0, .center) }
         case .pdf:
             return try await Task.detached(priority: .utility) {
                 try DescriptorImage.firstPage(descriptor: descriptor, byteCount: byteCount, maxPixelSize: maxPixelSize)
@@ -347,7 +348,7 @@ public actor ThumbnailService {
             let copy = dup(descriptor)
             guard copy >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             return await DescriptorAsset(descriptor: copy, name: name).frame(maxPixelSize: maxPixelSize).map { ($0, .center) }
-        case .audio, .propertyList, .machO, .archive, .document, .sqlite, .text, .binary:
+        case .audio, .propertyList, .machO, .archive, .assetCatalog, .document, .font, .sqlite, .html, .records, .text, .binary:
             // Audio artwork is a real thumbnail and deliberately absent: it
             // means loading the asset's metadata for every track in a folder,
             // and the waveform icon already says what the file is.

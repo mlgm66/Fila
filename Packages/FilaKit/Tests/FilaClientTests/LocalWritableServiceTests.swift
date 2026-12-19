@@ -47,7 +47,7 @@ struct LocalWritableServiceTests {
         let payload = Data((0 ..< (LocalFileServiceAdapter.chunkSize + 3)).map { UInt8(truncatingIfNeeded: $0) })
         let descriptor = try source(payload)
         defer { close(descriptor) }
-        let progress = WriteProgressLog()
+        let progress = CancelableLog<TransferProgress>()
         try await service.writeFile(from: descriptor, size: Int64(payload.count), to: ServicePath("out.bin"), policy: .failIfExists) {
             progress.append($0)
         }
@@ -125,7 +125,7 @@ struct LocalWritableServiceTests {
         let payload = Data(count: 24 * LocalFileServiceAdapter.chunkSize)
         let descriptor = try source(payload)
         defer { close(descriptor) }
-        let progress = WriteProgressLog()
+        let progress = CancelableLog<TransferProgress>()
         let task = Task {
             try await service.writeFile(from: descriptor, size: Int64(payload.count), to: ServicePath("big.bin"), policy: .failIfExists) {
                 progress.append($0)
@@ -149,6 +149,9 @@ struct LocalWritableServiceTests {
             try await service.removeEmptyDirectory(ServicePath("dir"))
         }
         try await service.removeFile(ServicePath("dir/a.txt"))
+        await #expect(throws: try WriteFailure.notFound(ServicePath("dir/a.txt"))) {
+            try await service.removeFile(ServicePath("dir/a.txt"))
+        }
         try await service.removeEmptyDirectory(ServicePath("dir"))
         #expect(!names().contains("dir"))
         await #expect(throws: try WriteFailure.notFound(ServicePath("dir"))) {
@@ -174,6 +177,23 @@ struct LocalWritableServiceTests {
     }
 
     @Test
+    func `Copying a directory as a file fails before any bytes are written`() async throws {
+        let service = adapter()
+        scratch.directory("folder")
+        let output = Darwin.open(scratch.path("output"), O_CREAT | O_WRONLY, 0o600)
+        try #require(output >= 0)
+        defer { close(output) }
+        let failure = await #expect(throws: FilaFailure.self) {
+            try await service.copyContents(of: ServicePath("folder"), to: output) { _ in
+                Issue.record("Unexpected copy progress")
+            }
+        }
+        #expect(failure?.systemError == EISDIR)
+        #expect(failure?.path == scratch.path("folder"))
+        #expect(lseek(output, 0, SEEK_END) == 0)
+    }
+
+    @Test
     func `A read descriptor is handed out for a file only`() async throws {
         let service = adapter()
         scratch.file("plain.txt", contents: "hello")
@@ -186,24 +206,5 @@ struct LocalWritableServiceTests {
             _ = try await service.openForReading(ServicePath("folder"))
         }
         #expect(failure?.systemError == EISDIR)
-    }
-}
-
-final class WriteProgressLog: @unchecked Sendable {
-    private let lock = NSLock()
-    private var log: [TransferProgress] = []
-    private var once: (@Sendable () -> Void)?
-    func append(_ progress: TransferProgress) {
-        lock.lock(); log.append(progress); lock.unlock()
-    }
-
-    var reports: [TransferProgress] {
-        lock.lock(); defer { lock.unlock() }; return log
-    }
-
-    /// A hook fired by the caller once, then cleared.
-    var cancelOnce: (@Sendable () -> Void)? {
-        get { lock.lock(); defer { lock.unlock() }; defer { once = nil }; return once }
-        set { lock.lock(); once = newValue; lock.unlock() }
     }
 }

@@ -74,6 +74,8 @@ struct DirectoryBulkReaderTests {
             expectMatchesStat(node, at: scratch.path("mixed/\(node.name)"))
         }
         #expect(byName["notes.txt"]?.size == 1234)
+        #expect(byName["folder"]?.directoryEntryCount == 0)
+        #expect(byName["notes.txt"]?.directoryEntryCount == nil)
         #expect(byName["flagged"]?.isHidden == true)
         #expect(byName[".dotfile"]?.isHidden == true)
         #expect(byName["notes.txt"]?.isHidden == false)
@@ -83,6 +85,20 @@ struct DirectoryBulkReaderTests {
         #expect(byName["dangling"]?.link == SymbolicLink(target: "nowhere", resolvedKind: nil))
         #expect(byName["dangling"]?.link?.isBroken == true)
         #expect(byName["pipe"]?.kind == .fifo)
+    }
+
+    @Test
+    func `Directory occupancy changes when its first item is added and removed`() async throws {
+        let root = scratch.directory("occupancy")
+        scratch.directory("occupancy/folder")
+        let empty = try await readAll(root).flatMap(\.self)
+        #expect(empty.first?.directoryEntryCount == 0)
+        let entry = scratch.file("occupancy/folder/.hidden")
+        let nonempty = try await readAll(root).flatMap(\.self)
+        #expect(nonempty.first?.directoryEntryCount == 1)
+        #expect(unlink(entry) == 0)
+        let emptied = try await readAll(root).flatMap(\.self)
+        #expect(emptied.first?.directoryEntryCount == 0)
     }
 
     /// devfs does not support a creation time. With `FSOPT_PACK_INVAL_ATTRS`

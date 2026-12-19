@@ -230,11 +230,6 @@ private enum Step {
 
 // MARK: - Meter
 
-/// The one owner of a transfer's counts and its report closure. Backends
-/// report progress from their own threads — an SMB actor, a local dispatch
-/// queue — so every read and write of the tally goes through this lock, and
-/// so does emitting the report, which is why the closure never sees a
-/// half-updated number.
 private final class Meter: @unchecked Sendable {
     private let lock = NSLock()
     private let report: @Sendable (TransferProgressReport) -> Void
@@ -251,60 +246,43 @@ private final class Meter: @unchecked Sendable {
     }
 
     func addPlanned(items: Int64, bytes: Int64) {
-        lock.lock()
-        itemsTotal += items
-        bytesTotal += bytes
-        lock.unlock()
+        lock.withLock {
+            itemsTotal += items
+            bytesTotal += bytes
+        }
     }
 
-    /// Planning is over; carrying begins. The bar is meaningful from here.
     func startCarrying() {
-        lock.lock()
-        planning = false
-        lock.unlock()
-        emit()
+        mutateAndEmit { planning = false }
     }
 
     func itemFinished(name: String) {
-        lock.lock()
-        itemsDone += 1
-        currentName = name
-        lock.unlock()
-        emit()
+        mutateAndEmit {
+            itemsDone += 1
+            currentName = name
+        }
     }
 
     func beginItem(name: String) {
-        lock.lock()
-        currentName = name
-        lock.unlock()
-        emit()
+        mutateAndEmit { currentName = name }
     }
 
-    /// Adds `delta` transferred bytes. Called from a backend's own thread.
     func addBytes(_ delta: Int64) {
         guard delta > 0 else { return }
-        lock.lock()
-        bytesDone += delta
-        lock.unlock()
-        emit()
+        mutateAndEmit { bytesDone += delta }
     }
 
-    func snapshotWhilePlanning(name: String) {
-        lock.lock()
-        currentName = name
-        lock.unlock()
-        emit()
-    }
-
-    private func emit() {
-        lock.lock()
-        let report = TransferProgressReport(
-            bytesDone: bytesDone, bytesTotal: bytesTotal,
-            itemsDone: itemsDone, itemsTotal: itemsTotal,
-            currentName: currentName, planning: planning,
-        )
-        lock.unlock()
-        self.report(report)
+    /// 锁内更新并取快照，解锁后通知调用方。
+    private func mutateAndEmit(_ change: () -> Void) {
+        let snapshot = lock.withLock {
+            change()
+            return TransferProgressReport(
+                bytesDone: bytesDone, bytesTotal: bytesTotal,
+                itemsDone: itemsDone, itemsTotal: itemsTotal,
+                currentName: currentName, planning: planning,
+            )
+        }
+        report(snapshot)
     }
 
     /// A per-leg counter that turns a backend's absolute `completed` into
@@ -494,7 +472,7 @@ private final class Run {
             meter.addPlanned(items: 1, bytes: size * legsPerFile)
             // Planning progress: the counts grow, the bar stays
             // indeterminate until carrying begins.
-            meter.snapshotWhilePlanning(name: step.source.name ?? "")
+            meter.beginItem(name: step.source.name ?? "")
         }
     }
 

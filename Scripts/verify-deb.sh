@@ -28,6 +28,8 @@ expect() {
 expect "Package" "$(dpkg-deb -f "$deb" Package)" "$package_id"
 expect "Version" "$(dpkg-deb -f "$deb" Version)" "$version"
 expect "Architecture" "$(dpkg-deb -f "$deb" Architecture)" "$architecture"
+expect "Conflicts" "$(dpkg-deb -f "$deb" Conflicts)" "wiki.qaq.fila"
+expect "Replaces" "$(dpkg-deb -f "$deb" Replaces)" "wiki.qaq.fila"
 
 contents="$(dpkg-deb --contents "$deb")"
 for payload in \
@@ -72,6 +74,9 @@ dpkg-deb -x "$deb" "$payload_root"
 installed_root="$payload_root$install_prefix"
 installed_app="$installed_root/Applications/Fila.app"
 installed_launchd="$installed_root/Library/LaunchDaemons/wiki.qaq.filad.plist"
+expect "App bundle matches package identity" \
+    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$installed_app/Info.plist")" \
+    "$package_id"
 python3 "$(dirname "$0")/verify-payload.py" "$installed_app" deb "$version" "$installed_root/usr/libexec/filad" "$installed_root/usr/libexec/fila-archive"
 bash "$(dirname "$0")/verify-save-action.sh" "$installed_app" deb
 bash "$(dirname "$0")/verify-composition.sh" "$installed_app" full
@@ -122,6 +127,7 @@ done
 # Every domain the old instance can live in is booted out before bootstrap:
 # roothide's launchctl can land the daemon in the per-user domain.
 postinst_body="$(dpkg-deb -I "$deb" postinst)"
+expect "App data directory" "$(sed -n 's/^app_data=//p' <<<"$postinst_body")" "/var/mobile/Documents/$package_id"
 for domain in system user/501 gui/501; do
     grep -F "bootout \"$domain/\$label\"" <<<"$postinst_body" >/dev/null || {
         echo "error: postinst does not boot out $domain" >&2

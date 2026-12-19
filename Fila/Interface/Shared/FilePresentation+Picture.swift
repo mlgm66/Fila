@@ -50,7 +50,9 @@ extension FilePresentation {
                 try await $0.open(path, flags: O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
             }
         }
-        if large || format(of: node) == .image,
+        let isImage = format(of: node) == .image
+        let showsImageThumbnail = large || (isImage && (node.name as NSString).pathExtension.lowercased() != "apng")
+        if showsImageThumbnail,
            let image = await ThumbnailService.shared.thumbnail(
                path: path,
                modified: node.modified,
@@ -62,8 +64,8 @@ extension FilePresentation {
         {
             return Task.isCancelled ? nil : .thumbnail(UIImage(cgImage: image))
         }
-        // 3. QuickLook's page, for a declared type no artwork matches — an
-        //    office document, say. A type with artwork keeps it: QuickLook's
+        // 3. QuickLook's page, for a declared type no artwork matches.
+        //    A type with artwork keeps it: QuickLook's
         //    page of a text file or a plist is a near-blank square, and an
         //    unknown extension, or none, has no thumbnailer at all. A file
         //    this process cannot read is staged into its own workspace.
@@ -101,7 +103,10 @@ extension FilePresentation {
             }
         }
         guard found, !Task.isCancelled else { return nil }
-        return large ? largeImage(for: .artwork("executable")) : image(for: .artwork("executable"))
+        let name = node.kind == .symbolicLink ? node.link?.target ?? node.name : node.name
+        let ext = (name as NSString).pathExtension.lowercased()
+        let icon = ext == "o" ? FileTypeArtwork.icon(extension: ext, format: .machO) : .artwork("executable")
+        return image(for: icon, large: large)
     }
 }
 

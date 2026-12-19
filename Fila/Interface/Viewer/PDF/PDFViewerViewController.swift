@@ -75,17 +75,7 @@ final class PDFViewerViewController: TabContentViewController {
             updatePage()
         } catch {
             pdfView.isHidden = true
-            let label = UILabel().then {
-                $0.text = FailureMessage.text(for: error)
-                $0.numberOfLines = 0
-                $0.textAlignment = .center
-                $0.textColor = .secondaryLabel
-            }
-            view.addSubview(label)
-            label.snp.makeConstraints { make in
-                make.centerY.equalToSuperview()
-                make.leading.trailing.equalTo(view.readableContentGuide)
-            }
+            showCenteredFailure(error)
         }
     }
 

@@ -22,6 +22,9 @@ public extension FilaLog {
         if let reason = failure.reason {
             line += " \(reason.rawValue)"
         }
+        if !failure.recoveryPaths.isEmpty {
+            line += " recovery \(failure.recoveryPaths.joined(separator: " · "))"
+        }
         return line
     }
 

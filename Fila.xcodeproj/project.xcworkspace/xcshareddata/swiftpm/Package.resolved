@@ -1,5 +1,5 @@
 {
-  "originHash" : "0f3d92f117d2e4d4cc6d81f24537c5841cb61f2a4bf68e3df3513cccde7ffcbb",
+  "originHash" : "3c9ff79a9c36825965d895586175239b6ec6aa1527728f3df2b75a2c3f40bb9f",
   "pins" : [
     {
       "identity" : "alertcontroller",
@@ -170,6 +170,15 @@
       "state" : {
         "revision" : "869129b7bf4ecc57b97d0193ad29690ca2134750",
         "version" : "1.8.1"
+      }
+    },
+    {
+      "identity" : "swiftdraw",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swhitty/SwiftDraw.git",
+      "state" : {
+        "revision" : "184372f0b9ca3f2b416e51e869ca93cfaed5c8a9",
+        "version" : "0.30.0"
       }
     },
     {

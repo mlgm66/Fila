@@ -19,6 +19,18 @@ protocol RemovalTracking: AnyObject {
 /// File menus share one implementation; the presenting screen owns navigation.
 @MainActor
 final class FileActions {
+    struct MenuElements {
+        let inspection: [UIMenuElement]
+        let operations: [UIMenuElement]
+
+        var viewerOpening: [UIMenuElement] = []
+        var trailingOperations: [UIMenuElement] = []
+
+        var combined: [UIMenuElement] { inspection + operations + viewerOpening + trailingOperations }
+
+        var viewerMore: [UIMenuElement] { inspection + viewerOpening + trailingOperations }
+    }
+
     weak var presenter: UIViewController?
     private let directory: String
     let didRemove: () -> Void
@@ -111,21 +123,37 @@ final class FileActions {
 
     private static var normalizedTrashCache: (path: String, normalized: String)?
 
+    func openInNewTabAction(for path: String) -> UIAction {
+        UIAction(
+            title: String(localized: "Open in New Tab"),
+            image: UIImage(systemName: "plus.square.on.square"),
+        ) { [weak presenter] _ in
+            presenter?.shell?.openInNewTab(path)
+        }
+    }
+
     /// Editors provide their existing unsaved-changes boundary. Reading a path or
     /// opening metadata does not leave editing; file-content actions do.
     func menuElements(
         for path: String,
         node: FileNode,
         additional: [UIMenuElement] = [],
+        viewAs: UIMenu? = nil,
         includesProperties: Bool = true,
-        groupsFileOperations: Bool = false,
+        includesShare: Bool = true,
         offersExtraction: Bool = true,
         select: (() -> Void)? = nil,
         preview: (() -> Void)? = nil,
         confirm: @escaping (@escaping () -> Void) -> Void = { $0() },
-    ) -> [UIMenuElement] {
+    ) -> MenuElements {
+        let viewing: [UIMenuElement] = viewAs.map { [$0] } ?? []
         if Self.isInTrash(path) {
-            return trashMenuElements(for: path, additional: additional, confirm: confirm)
+            return MenuElements(
+                inspection: trashMenuElements(
+                    for: path, additional: additional + viewing, includesProperties: includesProperties, confirm: confirm,
+                ),
+                operations: [],
+            )
         }
         let run: [UIMenuElement] = SystemCapabilities.runsPrograms && Self.canRun(node) ? [UIMenu(
             title: String(localized: "Run"),
@@ -135,11 +163,7 @@ final class FileActions {
                 runAction(path, user: .mobile, title: String(localized: "Run as mobile"), confirm: confirm),
             ],
         )] : []
-        let properties: [UIMenuElement] = includesProperties ? [
-            UIAction(title: String(localized: "Properties"), image: UIImage(systemName: "info.circle")) { [self] _ in
-                showProperties(path)
-            },
-        ] : []
+        let properties: [UIMenuElement] = includesProperties ? [propertiesAction(for: path)] : []
         let install = installAction(path, node: node, confirm: confirm).map { [$0] } ?? []
         // Selection from the row itself: the same act the ellipsis performs,
         // started at the row the thumb is on instead of at nothing. A screen
@@ -165,46 +189,18 @@ final class FileActions {
                 confirm { self.extract(path) }
             },
         ] : []
-        let inspection = additional + selection + previewActions + extraction + properties
-        let copy = UIMenu(
-            title: String(localized: "Copy"),
-            image: UIImage(systemName: "doc.on.doc"),
-            children: [
-                UIAction(title: String(localized: "File"), image: UIImage(systemName: "doc.on.doc")) { _ in
-                    confirm { FileClipboard.shared.take([path], cut: false) }
-                },
-                UIAction(title: String(localized: "File Name"), image: UIImage(systemName: "textformat")) { _ in
-                    UIPasteboard.general.string = (path as NSString).lastPathComponent
-                    Toast.show(String(localized: "Copied"))
-                },
-                UIAction(title: String(localized: "Path"), image: UIImage(systemName: "text.quote")) { _ in
-                    UIPasteboard.general.string = path
-                    Toast.show(String(localized: "Copied"))
-                },
-            ],
-        )
-        let operations: [UIMenuElement] = [
-            copy,
-            UIAction(title: String(localized: "Move"), image: UIImage(systemName: "scissors")) { _ in
-                confirm { FileClipboard.shared.take([path], cut: true) }
-            },
-            UIAction(title: String(localized: "Rename…"), image: UIImage(systemName: "pencil")) { [self] _ in
-                confirm { self.promptRename(path) }
-            },
-            compressAction(paths: { [path] }, confirm: confirm),
-        ]
-        // Only something with bytes can go to a share sheet — see
-        // `FileNode.isShareable`, where the rule and the `EINVAL` a folder
-        // used to answer with are written down.
-        let shareSheet: [UIMenuElement] = node.isShareable ? [
-            UIAction(
-                title: String(localized: "Open With…"),
-                image: UIImage(systemName: "square.and.arrow.up"),
-            ) { [self] _ in
-                confirm { self.share([path]) }
+        let tags: [UIMenuElement] = FileTagStore.shared.supports(path, kind: node.kind) ? [tagsAction([path], confirm: confirm)] : []
+        let inspection = additional + selection + previewActions + extraction + tags + properties
+        let isFolder = node.kind == .directory
+        let operations = itemOperations(for: path, isFolder: isFolder, confirm: confirm)
+        let shareSheet: [UIMenuElement] = includesShare && node.isShareable ? [
+            shareAction(openWith: !isFolder) { [self] in
+                confirm { self.share([path], folders: isFolder ? [path] : []) }
             },
         ] : []
-        let opening: [UIMenuElement] = shareSheet + run + install
+        let saveToPhotos = includesShare && node.isShareable && !isFolder ? saveToPhotosAction(for: path) : nil
+        let sharing = shareSheet + [saveToPhotos].compactMap { $0 }
+        let opening = (viewing.isEmpty ? sharing : []) + run + install
         let destructive: [UIMenuElement] = [
             UIAction(
                 title: Self.deleteTitle,
@@ -214,15 +210,91 @@ final class FileActions {
                 confirm { self.delete([path]) }
             },
         ]
-        if groupsFileOperations {
-            let file = UIMenu(
-                title: String(localized: "File Actions"),
-                image: UIImage(systemName: "doc"),
-                children: FilaMenu.groups(operations, opening, destructive),
-            )
-            return FilaMenu.groups(inspection, [file])
+        return MenuElements(
+            inspection: FilaMenu.groups(inspection),
+            operations: FilaMenu.groups(operations),
+            viewerOpening: viewing.isEmpty ? [] : FilaMenu.groups(viewing + sharing),
+            trailingOperations: FilaMenu.groups(opening, destructive),
+        )
+    }
+
+    func titleMenuElements(
+        for path: String,
+        isFolder: Bool,
+        supportsSharing: Bool,
+        mediaFormat: FileFormat? = nil,
+        allowsTransfer: Bool = true,
+        allowsMutation: Bool = true,
+        onRenamed: ((String) -> Void)? = nil,
+        confirm: @escaping (@escaping () -> Void) -> Void = { $0() },
+    ) -> [UIMenuElement] {
+        let properties = propertiesAction(for: path)
+        if Self.isTrashDestination(path) { return [properties] }
+        let operations = itemOperations(
+            for: path, isFolder: isFolder, allowsTransfer: allowsTransfer, allowsMutation: allowsMutation,
+            onRenamed: onRenamed, confirm: confirm,
+        )
+        var sharing: [UIMenuElement] = supportsSharing && allowsTransfer ? [
+            shareAction { [self] in
+                confirm { self.share([path], folders: isFolder ? [path] : []) }
+            },
+        ] : []
+        if supportsSharing, allowsTransfer, !isFolder, let save = saveToPhotosAction(for: path, format: mediaFormat) {
+            sharing.append(save)
         }
-        return FilaMenu.groups(inspection, operations, opening, destructive)
+        let tags: [UIMenuElement] = allowsMutation && FileTagStore.shared.supports(path, kind: isFolder ? .directory : .regular)
+            ? [tagsAction([path], confirm: confirm)] : []
+        return FilaMenu.groups(operations, tags + [properties] + sharing)
+    }
+
+    func imageTitleMenuElements(
+        name: String, image: CGImage?, index: Int, catalogPath: String, showProperties: @escaping () -> Void,
+    ) -> [UIMenuElement] {
+        let copyName = Self.copyNameAction(name)
+        guard let image else { return [copyName] }
+        return FilaMenu.groups([copyName], [
+            Self.propertiesAction(showProperties),
+            shareAction { [self] in shareCatalogImage(image, name: name) },
+            saveCatalogImageToPhotosAction(image, name: name, at: index, in: catalogPath),
+        ])
+    }
+
+    private func itemOperations(
+        for path: String,
+        isFolder: Bool,
+        allowsTransfer: Bool = true,
+        allowsMutation: Bool = true,
+        onRenamed: ((String) -> Void)? = nil,
+        confirm: @escaping (@escaping () -> Void) -> Void,
+    ) -> [UIMenuElement] {
+        var actions: [UIMenuElement] = []
+        if allowsTransfer {
+            let title = isFolder ? String(localized: "Copy Folder") : String(localized: "Copy File")
+            actions.append(UIAction(title: title, image: UIImage(systemName: "doc.on.doc")) { _ in
+                confirm { FileClipboard.shared.take([path], cut: false) }
+            })
+        }
+        let name = path == "/" ? path : (path as NSString).lastPathComponent
+        actions.append(Self.copyNameAction(name))
+        actions.append(Self.copyTextAction(path, title: String(localized: "Copy Path"), symbol: "text.quote"))
+        if allowsMutation {
+            actions.append(UIAction(title: String(localized: "Move"), image: UIImage(systemName: OperationCenter.Kind.move.symbol)) { _ in
+                confirm { FileClipboard.shared.take([path], cut: true) }
+            })
+            actions.append(UIAction(title: String(localized: "Rename…"), image: UIImage(systemName: "pencil")) { [self] _ in
+                confirm { self.promptRename(path, onRenamed: onRenamed) }
+            })
+        }
+        if allowsTransfer { actions.append(compressAction(paths: { [path] }, confirm: confirm)) }
+        return actions
+    }
+
+    private func propertiesAction(for path: String) -> UIAction {
+        Self.propertiesAction { [self] in showProperties(path) }
+    }
+
+    private static func propertiesAction(_ show: @escaping () -> Void) -> UIAction {
+        UIAction(title: String(localized: "Properties"), image: UIImage(systemName: "info.circle")) { _ in show() }
     }
 
     /// A trashed item's menu: back where it came from, or gone for good.
@@ -231,6 +303,7 @@ final class FileActions {
     private func trashMenuElements(
         for path: String,
         additional: [UIMenuElement],
+        includesProperties: Bool,
         confirm: @escaping (@escaping () -> Void) -> Void,
     ) -> [UIMenuElement] {
         [
@@ -243,13 +316,7 @@ final class FileActions {
                     ) { [self] _ in
                         confirm { self.putBack([path]) }
                     },
-                    UIAction(
-                        title: String(localized: "Properties"),
-                        image: UIImage(systemName: "info.circle"),
-                    ) { [self] _ in
-                        showProperties(path)
-                    },
-                ],
+                ] + (includesProperties ? [propertiesAction(for: path)] : []),
             ),
             UIMenu(
                 options: .displayInline,
@@ -339,21 +406,6 @@ final class FileActions {
             link: access,
             onProcessExit: onProcessExit,
         )
-        // The file being run, or the folder a shell starts in, then the
-        // terminal; a crumb on a folder goes back to its browser.
-        let screen = PathBarView.Crumb(title: terminal.title ?? "", icon: UIImage(systemName: "terminal"))
-        switch program {
-        case let .executable(path), let .installPackage(path):
-            terminal.decorationSource = LocalPathDecoration(
-                path: path,
-                icon: FilePresentation.image(kind: .regular, name: (path as NSString).lastPathComponent),
-                screen: screen,
-            )
-        case let .loginShell(workingDirectory):
-            if let workingDirectory {
-                terminal.decorationSource = LocalPathDecoration(directory: workingDirectory, screen: screen)
-            }
-        }
         if let navigation = presenter.navigationController {
             navigation.pushViewController(terminal, animated: true)
         } else if let shell = presenter.shell {
@@ -394,7 +446,7 @@ final class FileActions {
         )
     }
 
-    func promptRename(_ path: String) {
+    func promptRename(_ path: String, onRenamed: ((String) -> Void)? = nil) {
         guard let presenter = activePresenter else { return }
         // NSString, not URL: a file URL decomposes its components, so the
         // field would offer a different form of the name than the disk holds,
@@ -419,12 +471,13 @@ final class FileActions {
                 path,
                 to: ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name),
                 replacingExisting: false,
+                onRenamed: onRenamed,
             )
-        }.typingLiterally()
+        }.typingLiterally().withFilledAlertButtons()
         presenter.present(alert, animated: true)
     }
 
-    private func rename(_ source: String, to destination: String, replacingExisting: Bool) {
+    private func rename(_ source: String, to destination: String, replacingExisting: Bool, onRenamed: ((String) -> Void)?) {
         Task {
             do {
                 try await withSourceLocked {
@@ -432,15 +485,18 @@ final class FileActions {
                         try await $0.rename(source, to: destination, exclusive: !replacingExisting)
                     }
                 }
+                RecentDirectoryCache.shared.invalidate([source, destination])
+                FileTagStore.shared.relocated(from: source, to: destination)
                 session.local.invalidate([directory])
                 NotificationCenter.default.post(name: .filaJobFinished, object: [directory])
+                onRenamed?(destination)
                 didRemove()
             } catch let failure as FilaFailure where failure.systemError == EEXIST && !replacingExisting {
                 confirmDestruction(
                     title: URL(fileURLWithPath: destination).lastPathComponent,
                     message: String(localized: "An item with this name already exists. Replacing it cannot be undone — the replaced item does not go to the trash."),
                     confirm: String(localized: "Replace"),
-                ) { self.rename(source, to: destination, replacingExisting: true) }
+                ) { self.rename(source, to: destination, replacingExisting: true, onRenamed: onRenamed) }
             } catch { report(error) }
         }
     }
@@ -498,23 +554,76 @@ final class FileActions {
         }
     }
 
-    func share(_ paths: [String]) {
-        guard let first = paths.first else { return }
+    private static func copyNameAction(_ name: String) -> UIAction {
+        copyTextAction(name, title: String(localized: "Copy Name"), symbol: "textformat")
+    }
+
+    static func copyTextAction(_ text: String, title: String, symbol: String) -> UIAction {
+        UIAction(title: title, image: UIImage(systemName: symbol)) { _ in
+            UIPasteboard.general.string = text
+            Toast.show(String(localized: "Copied"))
+        }
+    }
+
+    func shareAction(openWith: Bool = false, isEnabled: Bool = true, _ perform: @escaping () -> Void) -> UIAction {
+        UIAction(
+            title: openWith ? String(localized: "Open With…") : String(localized: "Share File Item", defaultValue: "Share"),
+            image: UIImage(systemName: "square.and.arrow.up"),
+            attributes: isEnabled ? [] : .disabled,
+        ) { _ in
+            perform()
+        }
+    }
+
+    private func stageFolderForSharing(_ path: String) async throws -> StagedViewerFile {
+        let directory = try await session.makeTemporaryDirectory()
+        let cover = jobCover()
+        do {
+            let outcome = try await session.operations.awaitJob(
+                JobRequest(kind: .copy, sources: [path], destination: directory.path),
+                kind: .copy, subtitle: OperationCenter.describe([path]), feedback: .silent,
+            ) { identifier in
+                cover.show(job: identifier, in: self.session.operations)
+            }
+            guard outcome.code == .success else { throw outcome }
+            guard let published = outcome.path else { throw FilaFailure(errno: EIO, path: path) }
+            let name = (published as NSString).lastPathComponent
+            guard Self.isItemName(name) else { throw FilaFailure(errno: EIO, path: path) }
+            await cover.settled()
+            return StagedViewerFile(file: directory.appendingPathComponent(name, isDirectory: true))
+        } catch {
+            await session.discardTemporary(directory.path)
+            await cover.settled()
+            throw error
+        }
+    }
+
+    func share(_ snapshot: StagedViewerFile) {
+        presentShareSheet([snapshot])
+    }
+
+    private func presentShareSheet(_ snapshots: [StagedViewerFile]) {
+        guard let presenter = activePresenter else { return }
+        let sheet = UIActivityViewController(activityItems: snapshots.map(\.file), applicationActivities: nil)
+        sheet.completionWithItemsHandler = { [snapshots] _, _, _, _ in withExtendedLifetime(snapshots) {} }
+        presenter.anchor(sheet, to: presenter.view)
+        presenter.present(sheet, animated: true)
+    }
+
+    func share(_ paths: [String], folders: Set<String> = []) {
+        guard !paths.isEmpty else { return }
         presenter?.setEditing(false, animated: true)
         Task {
             do {
-                let url = try await session.stage(first)
-                let directory = url.deletingLastPathComponent()
-                guard let presenter = activePresenter else {
-                    try? FileManager.default.removeItem(at: directory)
-                    return
+                var snapshots: [StagedViewerFile] = []
+                for path in paths {
+                    if folders.contains(path) {
+                        snapshots.append(try await stageFolderForSharing(path))
+                    } else {
+                        snapshots.append(StagedViewerFile(file: try await session.stage(path)))
+                    }
                 }
-                let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-                sheet.completionWithItemsHandler = { _, _, _, _ in
-                    try? FileManager.default.removeItem(at: directory)
-                }
-                presenter.anchor(sheet, to: presenter.view)
-                presenter.present(sheet, animated: true)
+                presentShareSheet(snapshots)
             } catch { report(error) }
         }
     }
@@ -567,11 +676,11 @@ final class FileActions {
 
     func confirmDestruction(title: String, message: String, confirm: String, handler: @escaping () -> Void) {
         guard let presenter = activePresenter else { return }
-        let alert = AlertViewController(title: .init(title), message: .init(message)) { context in
-            context.addAction(title: String.LocalizationValue("Cancel")) {
+        let alert = FilaAlertViewController(title: .init(title), message: .init(message)) { context in
+            context.addAction(title: String.LocalizationValue("Cancel"), role: .cancel) {
                 context.dispose()
             }
-            context.addAction(title: .init(confirm), attribute: .accent) {
+            context.addAction(title: .init(confirm), role: .normal) {
                 context.dispose { handler() }
             }
         }

@@ -1,5 +1,16 @@
 import CArchiveLocale
 import Darwin
+#if targetEnvironment(simulator)
+import Foundation
+
+public enum ArchiveLocale {
+    public static func prepareSimulator() {
+        guard let directory = Bundle.module.url(forResource: "ArchiveLocales", withExtension: nil) else { return }
+        // 旧模拟器使用 RuneMagA，当前宿主的 locale 文件使用 RuneMagB。
+        _ = setenv("PATH_LOCALE", directory.path, 0)
+    }
+}
+#endif
 
 /// libarchive converts UTF-8 names through the native locale even when its
 /// UTF-8 entry APIs are used. The helper starts in C with an empty environment;

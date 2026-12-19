@@ -1,6 +1,9 @@
+import FilaBackendUI
 import FilaProtocol
 import Then
 import UIKit
+
+@MainActor private var externalFileSourceKey = 0
 
 extension UIViewController {
     /// The shell, from anywhere: a column of it, a stack inside a column, or a
@@ -25,6 +28,12 @@ extension UIViewController {
         }
     }
 
+    func presentDiscardPrompt(_ alert: UIViewController) {
+        let root = navigationController?.viewIfLoaded?.window?.rootViewController
+            ?? viewIfLoaded?.window?.rootViewController
+        TopPresenter.whenReady(from: root ?? self) { $0.present(alert, animated: true) }
+    }
+
     /// Shows a file: the viewer the registry picks, pushed into the tab it was
     /// opened from.
     ///
@@ -35,13 +44,23 @@ extension UIViewController {
     /// folder it came from rather than in a panel that never went away.
     ///
     /// A gallery lets an image viewer page through the folder's other images.
-    func openFile(at path: String, session: FileSession, gallery: ImageGallery? = nil) async {
+    func openFile(
+        at path: String, session: FileSession, gallery: ImageGallery? = nil, snapshot: StagedViewerFile? = nil,
+        externalSource: FileImport.Source? = nil, allowsArchiveExtraction: Bool = false,
+    ) async {
+        let navigation = navigationController ?? shell?.content.navigation
+        let source = navigation?.topViewController
         do {
             let details = try await session.perform(retryOnDisconnect: true) { try await $0.details(of: path) }
+            guard (navigationController ?? shell?.content.navigation) === navigation,
+                  navigation?.topViewController === source else { return }
             if details.node.isNavigable {
                 session.noteVisit(directory: path)
             }
-            await openFile(details, session: session, gallery: gallery)
+            await openFile(
+                details, session: session, gallery: gallery, snapshot: snapshot,
+                externalSource: externalSource, allowsArchiveExtraction: allowsArchiveExtraction,
+            )
         } catch let failure as FilaFailure {
             // Over whatever is up: a `fila://view` link arrives at the root,
             // which UIKit refuses to present from while a sheet is showing.
@@ -50,16 +69,36 @@ extension UIViewController {
     }
 
     /// The same dispatcher when the caller already holds the item's details.
-    func openFile(_ details: FileDetails, session: FileSession, gallery: ImageGallery? = nil) async {
+    func openFile(
+        _ details: FileDetails, session: FileSession, gallery: ImageGallery? = nil, snapshot: StagedViewerFile? = nil,
+        externalSource: FileImport.Source? = nil, allowsArchiveExtraction: Bool = false,
+    ) async {
         let shell = shell
         let navigation = navigationController ?? shell?.content.navigation
         let source = navigation?.topViewController
-        let viewer = await ViewerRegistry.makeViewer(for: details, link: session.link, gallery: gallery)
-            ?? PropertiesViewController(details: details, link: session.link)
-        // Opening may await the backend. A later tap or tab switch must not
-        // put this document on a different page's navigation stack.
+        let opening = await ViewerRegistry.prepareOpening(
+            for: details, link: session.link, gallery: gallery, snapshot: snapshot,
+            allowsArchiveExtraction: allowsArchiveExtraction,
+        )
+        // 等待后端期间，来源页面可能已经切换。
         guard !Task.isCancelled, let navigation,
               navigation.topViewController === source else { return }
+        let viewer: UIViewController
+        switch opening {
+        case let .viewer(controller):
+            viewer = controller
+        case .extractArchive:
+            guard navigation.viewIfLoaded?.window != nil else { return }
+            let directory = (details.path as NSString).deletingLastPathComponent
+            FileActions(presenter: self, directory: directory).extract(details.path)
+            return
+        case .unsupported:
+            guard snapshot == nil else { return }
+            viewer = PropertiesViewController(details: details, link: session.link)
+        }
+        if let externalSource {
+            objc_setAssociatedObject(viewer, &externalFileSourceKey, externalSource, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        }
         if navigationController != nil {
             guard navigation.viewIfLoaded?.window != nil else { return }
             navigation.pushViewController(viewer, animated: true)

@@ -287,7 +287,7 @@ final class WebDAVConnectionViewController: UITableViewController {
                     Task { @MainActor in await self?.commit(saving) }
                 }
             }
-        }
+        }.withFilledAlertButtons()
         present(alert, animated: true)
     }
 

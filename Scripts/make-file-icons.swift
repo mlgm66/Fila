@@ -14,12 +14,8 @@
 // icon artwork, so it cannot run on the build the app ships from, and the
 // output is checked in.
 //
-// Every icon here is Apple's: bundled icons come from `CoreTypes.bundle`,
-// composed icons come from `NSWorkspace`, and imported artwork is retained
-// under `Scripts/Artwork`. Shipping them inside the deb is redistribution of
-// Apple artwork, done deliberately: the pictures QuickLook draws on the
-// device are low-resolution, and a blank tile for an app. A file type with no
-// entry here is drawn by the device (`DeviceIcons`).
+// 文件图案取自 CoreTypes 和 Apple 文件类型。
+// 只接受 Apple 应用为所有者的文件扩展名图案，避免收录默认播放器或浏览器图标。
 
 import AppKit
 import UniformTypeIdentifiers
@@ -42,19 +38,20 @@ enum Source {
     case badge(String)
     case composed(String)
     case imported(String)
+    case appleFileExtension(String)
+    case documentMark(String)
+    case filledFolder
 }
 
 let icons: [(name: String, source: Source, large: Bool)] = [
     // What `FilePresentation` pictures a node with; the properties page draws
     // each one large.
     ("folder", .bundled("GenericFolderIcon"), true),
+    ("folder-filled", .filledFolder, true),
     ("application", .bundled("GenericApplicationIcon"), true),
-    // Bundles, files and nodes the composed icon says nothing about, but
-    // CoreTypes has a picture for: kernel extensions and frameworks, crash
-    // and panic reports, fonts.
     ("kext", .bundled("KEXT"), true),
     ("report", .bundled("ProblemReport"), true),
-    ("font", .bundled("ProfileFont"), true),
+    ("font", .composed("public.font"), true),
     // A fifo, a socket or a device node: Finder's gear. `UnknownFSObjectIcon`
     // is the literal match, but it is a faint dashed outline that all but
     // vanishes on a light row.
@@ -73,6 +70,36 @@ let icons: [(name: String, source: Source, large: Bool)] = [
     ("video", .composed("public.movie"), true),
     ("pdf", .composed("com.adobe.pdf"), true),
     ("executable", .composed("public.unix-executable"), true),
+    ("contact", .appleFileExtension("vcf"), true),
+    ("calendar", .appleFileExtension("ics"), true),
+    ("mail", .appleFileExtension("eml"), true),
+    ("ebook", .appleFileExtension("epub"), true),
+    ("csv", .appleFileExtension("csv"), true),
+    ("rtf", .appleFileExtension("rtf"), true),
+    ("disk-image", .appleFileExtension("dmg"), true),
+    ("installer", .appleFileExtension("pkg"), true),
+    ("ipa", .appleFileExtension("ipa"), true),
+    ("c-header", .appleFileExtension("h"), true),
+    ("objective-c-source", .appleFileExtension("m"), true),
+    ("c-source", .appleFileExtension("c"), true),
+    ("cpp-source", .appleFileExtension("cpp"), true),
+    ("swift", .composed("public.swift-source"), true),
+    ("strings", .composed("com.apple.xcode.strings-text"), true),
+    ("stringsdict", .composed("com.apple.xcode.strings-dictionary"), true),
+    ("entitlements", .composed("com.apple.xcode.entitlements-property-list"), true),
+    ("mobileconfig", .composed("com.apple.mobileconfig"), true),
+    ("xcodeproj", .composed("com.apple.xcode.project"), true),
+    ("xcworkspace", .composed("com.apple.dt.document.workspace"), true),
+    ("bundle", .composed("com.apple.generic-bundle"), true),
+    ("xcframework", .composed("com.apple.xcframework"), true),
+    ("dsym", .composed("com.apple.xcode.dsym"), true),
+    ("xctest", .composed("com.apple.dt.bundle.unit-test.xctest"), true),
+    ("web-document", .documentMark("globe"), true),
+    ("code-document", .documentMark("chevron.left.forwardslash.chevron.right"), true),
+    ("database", .documentMark("cylinder"), true),
+    ("binary", .documentMark("memorychip"), true),
+    ("package", .documentMark("shippingbox"), true),
+    ("disk-document", .documentMark("externaldrive"), true),
     // The sidebar's presets: the root, the bootstrap, the camera roll, the
     // iTunes library, the mobile home, the inbox files are shared into, the trash.
     ("drive-internal", .imported("磁盘-内置-Internal.png"), false),
@@ -134,7 +161,7 @@ func trimmed(_ image: NSImage) -> NSImage {
     return NSImage(cgImage: mark, size: NSSize(width: box.width, height: box.height))
 }
 
-func render(_ image: NSImage, points: CGFloat, scale: Int) -> Data? {
+func render(_ image: NSImage, mark: NSImage?, hasPaper: Bool, points: CGFloat, scale: Int) -> Data? {
     let pixels = Int(points) * scale
     guard let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil,
@@ -161,17 +188,66 @@ func render(_ image: NSImage, points: CGFloat, scale: Int) -> Data? {
         width: drawn.width,
         height: drawn.height,
     ))
+    if let mark {
+        let height = points * 0.29
+        let width = min(points * 0.36, height * mark.size.width / max(1, mark.size.height))
+        mark.draw(in: NSRect(x: (points - width) / 2, y: points * 0.38, width: width, height: height))
+    }
+    if hasPaper {
+        NSColor(white: 1, alpha: 0.97).setFill()
+        let paper = NSRect(x: points * 0.065, y: points * 0.733, width: points * 0.87, height: points * 0.035)
+        NSBezierPath(roundedRect: paper, xRadius: points * 0.022, yRadius: points * 0.022).fill()
+    }
     NSGraphicsContext.restoreGraphicsState()
     return bitmap.representation(using: .png, properties: [:])
 }
 
+func appleExtensionIcon(_ ext: String) -> NSImage? {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("Document").appendingPathExtension(ext)
+        try Data().write(to: file)
+        guard let owner = NSWorkspace.shared.urlForApplication(toOpen: file),
+              Bundle(url: owner)?.bundleIdentifier?.hasPrefix("com.apple.") == true
+        else { return nil }
+        return NSWorkspace.shared.icon(forFile: file.path)
+    } catch {
+        return nil
+    }
+}
+
+func documentMark(_ name: String) -> NSImage? {
+    guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil),
+          let mark = symbol.withSymbolConfiguration(.init(pointSize: 100, weight: .medium))
+    else { return nil }
+    let image = NSImage(size: mark.size, flipped: false) { bounds in
+        mark.draw(in: bounds)
+        NSColor(white: 0.56, alpha: 1).setFill()
+        bounds.fill(using: .sourceIn)
+        return true
+    }
+    return image
+}
+
 let requestedIcons = Set(CommandLine.arguments.dropFirst())
 for (name, source, large) in icons where requestedIcons.isEmpty || requestedIcons.contains(name) {
+    let mark: NSImage?
+    if case let .documentMark(symbol) = source {
+        guard let artwork = documentMark(symbol) else { fatalError("Missing glyph for \(name)") }
+        mark = artwork
+    } else {
+        mark = nil
+    }
     let image: NSImage? = switch source {
     case let .bundled(file): NSImage(contentsOfFile: coreTypes + file + ".icns")
     case let .badge(file): NSImage(contentsOfFile: coreTypes + file + ".icns").map(trimmed)
     case let .composed(identifier): UTType(identifier).map(NSWorkspace.shared.icon(for:))
     case let .imported(file): NSImage(contentsOf: repository.appendingPathComponent("Scripts/Artwork/\(file)"))
+    case let .appleFileExtension(ext): appleExtensionIcon(ext)
+    case .documentMark: NSWorkspace.shared.icon(for: .data)
+    case .filledFolder: NSImage(contentsOfFile: coreTypes + "GenericFolderIcon.icns")
     }
     guard let image else {
         // A source a newer macOS dropped keeps the copy already checked in.
@@ -188,9 +264,14 @@ for (name, source, large) in icons where requestedIcons.isEmpty || requestedIcon
         let directory = output.appendingPathComponent("\(set).imageset")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var manifest: [[String: String]] = []
-        for scale in [1, 2, 3] {
+        let scales: [Int] = switch source {
+        case .composed, .appleFileExtension, .documentMark: [suffix.isEmpty ? 3 : 2]
+        default: [1, 2, 3]
+        }
+        for scale in scales {
             let file = "\(set)@\(scale)x.png"
-            guard let data = render(image, points: points, scale: scale) else { exit(1) }
+            let hasPaper = if case .filledFolder = source { true } else { false }
+            guard let data = render(image, mark: mark, hasPaper: hasPaper, points: points, scale: scale) else { exit(1) }
             try data.write(to: directory.appendingPathComponent(file))
             manifest.append(["idiom": "universal", "scale": "\(scale)x", "filename": file])
         }

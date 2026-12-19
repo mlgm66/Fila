@@ -173,14 +173,13 @@ check_runtime_symbols() {
         [[ -f "$runtime_root/usr/lib/swift/$library.dylib" ]] || continue
         exports="$export_cache/$library"
         if [[ ! -f "$exports" ]]; then
-            # An overlay (libswiftUIKit, libswiftDarwin, …) re-exports its
-            # framework, and what it re-exports is not in its own symbol table.
-            # Only a library that re-exports nothing can be read this way; the
-            # runtime itself (libswiftCore, libswift_Concurrency, …) is one.
+            # 整库重导出需要检查目标框架，逐符号重导出则已列在导出表中。
             if otool -l "$runtime_root/usr/lib/swift/$library.dylib" | grep -q LC_REEXPORT_DYLIB; then
                 : >"$exports.skip"
             fi
-            nm -gU "$runtime_root/usr/lib/swift/$library.dylib" 2>/dev/null | awk '{ print $NF }' | sort -u >"$exports"
+            xcrun dyld_info -exports "$runtime_root/usr/lib/swift/$library.dylib" \
+                | awk '$1 ~ /^0x[[:xdigit:]]+$/ || $1 == "[re-export]" { print $2 }' \
+                | sort -u >"$exports"
         fi
         [[ ! -f "$exports.skip" ]] || continue
         while IFS= read -r symbol; do

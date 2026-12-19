@@ -23,12 +23,12 @@ func archiveFailure(_ handle: OpaquePointer) -> FormatFailure {
     // the wording ever changes the user gets the damaged sentence with the true
     // reason still attached, which is a soft landing.
     if message.hasPrefix("Unsupported") || message.hasPrefix("Unrecogni") {
-        return .unsupported(message)
+        return .unsupported(.diagnostic(message))
     }
     // "Passphrase required for this entry" and "Incorrect passphrase" are the
     // two ways the zip reader says it, and both have the same way out.
     if message.localizedCaseInsensitiveContains("passphrase") {
         return .wrongPassword
     }
-    return .damaged(message)
+    return .damaged(.diagnostic(message))
 }

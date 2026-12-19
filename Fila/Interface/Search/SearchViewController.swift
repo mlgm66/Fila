@@ -26,17 +26,19 @@ final class SearchViewController: TabContentViewController {
     /// page appears.
     private var interruptedQuery: String?
     private var query = ""
+    private var filters = SearchFilters()
+    private var criteria = FileSearchCriteria(text: "", filters: SearchFilters(), includesHidden: false)
     private var isSearching = false
     private var failure: String?
-    /// Links to directories the walk passed over. Nonzero means something
-    /// below this folder was not searched, and the footer says so.
-    private var skippedLinks = 0
+    private var coverage = FileSearch.Coverage()
     private var currentDirectory = ""
     private var lastProgressDraw = Date.distantPast
     private var lastHitsDraw = Date.distantPast
 
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, FileSearchResult>!
+    private let filterBar = UIView()
+    private let filterButton = UIButton()
     /// Stands in for the search field's magnifier while a walk is still
     /// running behind rows that are already on screen.
     private let spinner = UIActivityIndicatorView(style: .medium).then {
@@ -44,21 +46,18 @@ final class SearchViewController: TabContentViewController {
     }
 
     private var magnifier: UIView?
+    private lazy var retryControl = UIRefreshControl().then {
+        $0.addAction(UIAction { [weak self] _ in self?.retrySearch() }, for: .valueChanged)
+    }
 
-    init(root: String, query: String? = nil, scope: Scope = .subfolders) {
+    init(root: String, query: String? = nil) {
         self.root = root
         initialQuery = query
-        self.scope = scope
+        scope = query != nil || AppPreferences.shared.searchesSubfolders ? .subfolders : .folder
         super.init(nibName: nil, bundle: nil)
         title = String(localized: "Search")
         trailingNavigationItems = [Self.actionsItem(menu: nil)]
         updateScopeMenu()
-        // The folder being searched, then this screen; a crumb on the
-        // folder or an ancestor goes back to its browser.
-        decorationSource = LocalPathDecoration(
-            directory: root,
-            screen: PathBarView.Crumb(title: title ?? "", icon: UIImage(systemName: "magnifyingglass")),
-        )
     }
 
     @available(*, unavailable)
@@ -101,6 +100,7 @@ final class SearchViewController: TabContentViewController {
             make.top.bottom.equalToSuperview()
             make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
         }
+        installFilterBar()
         if #available(iOS 26.0, *) {
             collectionView.topEdgeEffect.style = .soft
             collectionView.bottomEdgeEffect.style = .soft
@@ -161,8 +161,8 @@ final class SearchViewController: TabContentViewController {
     /// cancelled sends both pages `viewWillAppear`, and each would restart
     /// its walk and stop the other's over a gesture that went nowhere.
     private func resumeWalk() {
-        if let query = interruptedQuery {
-            start(query)
+        if interruptedQuery != nil || criteria.includesHidden != session.showsHidden {
+            start(interruptedQuery ?? query)
         } else if walk != nil, scope == .subfolders {
             interruptOtherWalks()
         }
@@ -186,6 +186,9 @@ final class SearchViewController: TabContentViewController {
         super.viewDidDisappear(animated)
         if navigationController?.viewControllers.contains(where: { $0 === self }) != true {
             stopSearch()
+        } else if walk != nil, navigationController?.topViewController !== self || view.window == nil {
+            interruptedQuery = query
+            stopSearch()
         }
     }
 
@@ -205,19 +208,69 @@ final class SearchViewController: TabContentViewController {
         }
         navigationItem.rightBarButtonItem?.menu = UIMenu(children: [
             FilaMenu.selection(title: String(localized: "Search In"), actions: actions),
-            settingsMenuElement,
+            UIMenu(options: .displayInline, children: [
+                UIAction(title: String(localized: "Filters…"), image: UIImage(systemName: "line.3.horizontal.decrease.circle")) { [weak self] _ in
+                    self?.presentFilters()
+                },
+            ]),
         ])
     }
 
     private func selectScope(_ scope: Scope) {
+        AppPreferences.shared.searchesSubfolders = scope == .subfolders
         guard self.scope != scope else { return }
         self.scope = scope
         updateScopeMenu()
-        // A subtree walk is deliberate; switching the scope must not start one.
-        start(scope == .folder ? navigationItem.searchController?.searchBar.text ?? "" : "")
+        start(query)
     }
 
-    private func start(_ needle: String) {
+    private func installFilterBar() {
+        filterBar.backgroundColor = .systemBackground
+        view.addSubview(filterBar)
+        filterBar.snp.makeConstraints {
+            $0.top.leading.trailing.equalTo(view.safeAreaLayoutGuide)
+        }
+        filterBar.addSubview(filterButton)
+        filterButton.snp.makeConstraints {
+            $0.leading.equalToSuperview().offset(16)
+            $0.top.bottom.equalToSuperview()
+            $0.height.greaterThanOrEqualTo(44)
+        }
+        filterButton.addAction(UIAction { [weak self] _ in self?.presentFilters() }, for: .touchUpInside)
+        updateFilterBar()
+    }
+
+    private func updateFilterBar() {
+        filterBar.isHidden = filters.count == 0
+        var config = UIButton.Configuration.tinted()
+        config.title = String(localized: "Filters · \(filters.count)")
+        config.image = UIImage(systemName: "line.3.horizontal.decrease.circle")
+        config.imagePadding = 6
+        config.cornerStyle = .capsule
+        filterButton.configuration = config
+        var insets = collectionView.contentInset
+        insets.top = filterBar.isHidden ? 0 : 44
+        collectionView.contentInset = insets
+        collectionView.verticalScrollIndicatorInsets.top = insets.top
+    }
+
+    private func presentFilters() {
+        let controller = SearchFiltersViewController(filters: filters) { [weak self] value in
+            guard let self else { return }
+            filters = value
+            updateFilterBar()
+            start(query)
+        }
+        let navigation = UINavigationController(rootViewController: controller)
+        if let search = navigationItem.searchController, search.isActive, search.viewIfLoaded?.window != nil {
+            search.searchBar.resignFirstResponder()
+            search.presentAsSheet(navigation)
+        } else {
+            presentAsSheet(navigation)
+        }
+    }
+
+    private func start(_ needle: String, debounced: Bool = false) {
         walk?.cancel()
         walk = nil
         let searchID = UUID()
@@ -226,11 +279,13 @@ final class SearchViewController: TabContentViewController {
         loadingFolderEntries = []
         hits = []
         query = needle
+        criteria = FileSearchCriteria(text: needle, filters: filters, includesHidden: session.showsHidden)
         failure = nil
-        skippedLinks = 0
+        coverage = FileSearch.Coverage()
         currentDirectory = root
-        isSearching = scope == .folder ? folderEntries == nil : !needle.isEmpty
+        isSearching = criteria.isActive
         if scope == .folder, let folderEntries {
+            isSearching = false
             filterFolder(folderEntries)
             return
         }
@@ -239,10 +294,14 @@ final class SearchViewController: TabContentViewController {
         if scope == .subfolders {
             interruptOtherWalks()
         }
-        walk = Task { [weak self, scope] in
+        walk = Task { [weak self, scope, criteria] in
+            if debounced, scope == .subfolders {
+                do { try await Task.sleep(nanoseconds: 350_000_000) }
+                catch { return }
+            }
             guard let self, !Task.isCancelled, self.searchID == searchID else { return }
-            if scope == .folder {
-                do {
+            do {
+                if scope == .folder {
                     for try await page in DirectoryReader.pages(in: root, session: session) {
                         guard !Task.isCancelled, self.searchID == searchID else { return }
                         guard page.count <= DirectoryReader.maximumEntryCount - loadingFolderEntries.count else {
@@ -254,33 +313,33 @@ final class SearchViewController: TabContentViewController {
                     guard !Task.isCancelled, self.searchID == searchID else { return }
                     folderEntries = loadingFolderEntries
                     loadingFolderEntries = []
-                } catch let failure as FilaFailure {
+                } else {
+                    let result = try await FileSearch.run(
+                        root: root,
+                        criteria: criteria,
+                        session: session,
+                    ) { directory in
+                        guard !Task.isCancelled, self.searchID == searchID else { return }
+                        self.currentDirectory = directory
+                        guard Date().timeIntervalSince(self.lastProgressDraw) > 0.2 else { return }
+                        self.lastProgressDraw = Date()
+                        self.updateStatus()
+                    } onHit: { hit in
+                        guard !Task.isCancelled, self.searchID == searchID else { return }
+                        self.hits.append(hit)
+                        // By time, not by count: an apply costs by the rows already
+                        // listed, and thousands of hits a few at a time would spend
+                        // the main thread diffing the same list over and over.
+                        guard self.hits.count == 1 || Date().timeIntervalSince(self.lastHitsDraw) > 0.25 else { return }
+                        self.lastHitsDraw = Date()
+                        self.apply()
+                    }
                     guard !Task.isCancelled, self.searchID == searchID else { return }
-                    self.failure = FailureText.summary(for: failure)
-                } catch {}
-            } else {
-                let skipped = await FileSearch.run(
-                    root: root,
-                    needle: needle,
-                    session: session,
-                ) { directory in
-                    guard !Task.isCancelled, self.searchID == searchID else { return }
-                    self.currentDirectory = directory
-                    guard Date().timeIntervalSince(self.lastProgressDraw) > 0.2 else { return }
-                    self.lastProgressDraw = Date()
-                    self.updateStatus()
-                } onHit: { hit in
-                    guard !Task.isCancelled, self.searchID == searchID else { return }
-                    self.hits.append(hit)
-                    // By time, not by count: an apply costs by the rows already
-                    // listed, and thousands of hits a few at a time would spend
-                    // the main thread diffing the same list over and over.
-                    guard self.hits.count == 1 || Date().timeIntervalSince(self.lastHitsDraw) > 0.25 else { return }
-                    self.lastHitsDraw = Date()
-                    self.apply()
+                    coverage = result
                 }
+            } catch {
                 guard !Task.isCancelled, self.searchID == searchID else { return }
-                skippedLinks = skipped
+                failure = (error as? FilaFailure).map(FailureText.summary(for:)) ?? error.localizedDescription
             }
             guard !Task.isCancelled, self.searchID == searchID else { return }
             walk = nil
@@ -297,8 +356,9 @@ final class SearchViewController: TabContentViewController {
             showsHidden: session.showsHidden,
             sortKey: session.sortKey,
             ascending: session.sortAscending,
+            foldersFirst: AppPreferences.shared.foldersFirst,
         )
-        let matches = query.isEmpty ? [] : entries.filter { $0.name.localizedStandardContains(query) }
+        let matches = entries.filter(criteria.matches)
         hits = arrangement.arrange(matches).map { FileSearchResult(directory: root, node: $0) }
         apply()
     }
@@ -330,19 +390,28 @@ final class SearchViewController: TabContentViewController {
     /// What the list does not show: nil when it is complete. Only a subtree
     /// walk can be cut short or pass over a link; This Folder lists everything.
     private var footerText: String? {
-        guard scope == .subfolders, !hits.isEmpty else { return nil }
-        var lines: [String] = []
-        if hits.count >= FileSearch.resultLimit {
+        guard !hits.isEmpty else { return nil }
+        var lines = coverageNotes
+        if scope == .subfolders, hits.count >= FileSearch.resultLimit {
             lines.append(
                 String(localized: "Showing the first \(FileSearch.resultLimit) matches. Try a more specific name."),
             )
         }
-        if skippedLinks > 0 {
+        if let failure { lines.append(failure) }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    private var coverageNotes: [String] {
+        var lines: [String] = []
+        if coverage.skippedFolders > 0 {
+            lines.append(String(localized: "Some folders could not be searched."))
+        }
+        if coverage.skippedLinks > 0 {
             lines.append(
                 String(localized: "Symbolic links were not followed, so items they point to were not searched."),
             )
         }
-        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+        return lines
     }
 
     private var hasFooterLayout = false
@@ -366,7 +435,13 @@ final class SearchViewController: TabContentViewController {
     private func updateStatus() {
         // The empty states are read while the keyboard is up; centre them in
         // the band above it instead of behind it.
-        collectionView.showStatus(status, followsKeyboard: true)
+        collectionView.showStatus(status, action: { [weak self] in self?.retrySearch() }, followsKeyboard: true)
+        let canRetry = !isSearching && !hits.isEmpty && (failure != nil || coverage.skippedFolders > 0)
+        if canRetry {
+            if collectionView.refreshControl == nil { collectionView.refreshControl = retryControl }
+        } else if collectionView.refreshControl != nil {
+            collectionView.refreshControl = nil
+        }
         // Empty results already show their own loading indicator. Once hits
         // arrive, the only remaining question is whether more may come, and
         // the search field's magnifier is the one slot that can say so
@@ -379,6 +454,11 @@ final class SearchViewController: TabContentViewController {
             spinner.stopAnimating()
             field?.leftView = magnifier
         }
+    }
+
+    private func retrySearch() {
+        retryControl.endRefreshing()
+        start(query)
     }
 
     private func stopSearch() {
@@ -414,23 +494,33 @@ final class SearchViewController: TabContentViewController {
                 symbol: "exclamationmark.triangle",
                 title: String(localized: "Unable to Read Folder"),
                 detail: failure,
+                button: String(localized: "Try Again"),
             )
         }
         if isSearching {
             return .loading(String(localized: "Searching…"), detail: currentDirectory)
         }
-        guard !query.isEmpty else {
+        let notes = coverageNotes
+        if !notes.isEmpty {
+            return .message(
+                symbol: "exclamationmark.triangle",
+                title: String(localized: "Search Incomplete"),
+                detail: notes.joined(separator: "\n"),
+                button: coverage.skippedFolders > 0 ? String(localized: "Try Again") : nil,
+            )
+        }
+        guard criteria.isActive else {
             return .message(
                 symbol: "magnifyingglass",
                 title: scope == .folder
                     ? String(localized: "Search This Folder")
                     : String(localized: "Search Subfolders"),
                 detail: scope == .subfolders
-                    ? String(localized: "Enter a name, then tap Search to include subfolders.")
+                    ? String(localized: "Enter a name to search this folder and its subfolders.")
                     : nil,
             )
         }
-        let detail = scope == .folder
+        let detail = query.isEmpty ? String(localized: "No items match the selected filters.") : scope == .folder
             ? String(localized: "Nothing in this folder matches “\(query)”.")
             : String(localized: "Nothing in this folder or its subfolders matches “\(query)”.")
         return .message(symbol: "magnifyingglass", title: String(localized: "No Matches"), detail: detail)
@@ -454,20 +544,14 @@ extension SearchViewController: UISearchControllerDelegate {
 
 extension SearchViewController: UISearchBarDelegate {
     func searchBar(_: UISearchBar, textDidChange searchText: String) {
-        guard scope == .folder else {
-            start("")
+        let next = FileSearchCriteria(text: searchText, filters: filters, includesHidden: session.showsHidden)
+        if scope == .folder, folderEntries == nil, walk != nil, next.isActive {
+            query = searchText
+            criteria = next
+            filterFolder(loadingFolderEntries)
             return
         }
-        query = searchText
-        if let folderEntries {
-            filterFolder(folderEntries)
-        } else if isSearching {
-            // Refilter the pages already received while the next one waits;
-            // widening the query must also bring their hidden matches back.
-            filterFolder(loadingFolderEntries)
-        } else {
-            start(searchText)
-        }
+        start(searchText, debounced: true)
     }
 
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
@@ -476,7 +560,7 @@ extension SearchViewController: UISearchBarDelegate {
     }
 
     func searchBarCancelButtonClicked(_: UISearchBar) {
-        stopSearch()
+        start("")
     }
 }
 
@@ -484,14 +568,14 @@ extension SearchViewController: UICollectionViewDelegate {
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
         guard let hit = dataSource.itemIdentifier(for: indexPath) else { return }
-        open(hit)
+        open(hit, allowsArchiveExtraction: true)
     }
 
-    private func open(_ hit: FileSearchResult) {
+    private func open(_ hit: FileSearchResult, allowsArchiveExtraction: Bool = false) {
         if hit.node.isNavigable {
             navigationController?.pushViewController(FileBrowserViewController(directory: hit.path), animated: true)
         } else {
-            Task { await openFile(at: hit.path, session: session) }
+            Task { await openFile(at: hit.path, session: session, allowsArchiveExtraction: allowsArchiveExtraction) }
         }
     }
 
@@ -504,6 +588,12 @@ extension SearchViewController: UICollectionViewDelegate {
         guard let hit = dataSource.itemIdentifier(for: indexPath) else { return nil }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             guard let self else { return nil }
+            let actions = FileActions(presenter: self, directory: hit.directory) { [weak self] in
+                guard let self else { return }
+                hits.removeAll { $0 == hit }
+                folderEntries?.removeAll { $0 == hit.node }
+                apply()
+            }
             var additional: [UIMenuElement] = [
                 UIAction(
                     title: String(localized: "Reveal in Folder"),
@@ -513,18 +603,7 @@ extension SearchViewController: UICollectionViewDelegate {
                 },
             ]
             if hit.node.isNavigable {
-                additional.append(UIAction(
-                    title: String(localized: "Open in New Tab"),
-                    image: UIImage(systemName: "plus.square.on.square"),
-                ) { [weak self] _ in
-                    self?.shell?.openInNewTab(hit.path)
-                })
-            }
-            let actions = FileActions(presenter: self, directory: hit.directory) { [weak self] in
-                guard let self else { return }
-                hits.removeAll { $0 == hit }
-                folderEntries?.removeAll { $0 == hit.node }
-                apply()
+                additional.append(actions.openInNewTabAction(for: hit.path))
             }
             return UIMenu(
                 title: hit.node.name,
@@ -533,7 +612,7 @@ extension SearchViewController: UICollectionViewDelegate {
                     node: hit.node,
                     additional: additional,
                     preview: { [weak self] in self?.open(hit) },
-                ),
+                ).combined,
             )
         }
     }

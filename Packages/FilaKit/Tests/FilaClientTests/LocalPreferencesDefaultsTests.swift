@@ -18,6 +18,110 @@ struct LocalPreferencesDefaultsTests {
     }
 
     @Test
+    func `Local and Files favorites keep a shared order and independent aliases`() throws {
+        try withDefaults { defaults in
+            let local = try ServicePath("/var/mobile/Documents")
+            let later = try ServicePath("/var/mobile/Other")
+            defaults.set(["/var/mobile/Documents"], forKey: "favorites")
+            let make = { LocalFileBackend(access: LocalFileService(), storage: LocalPreferencesDefaults(defaults: defaults)) }
+            let backend = make()
+            let folder = FilesFolderFavorite(
+                bookmark: Data([1, 2, 3]), path: "/provider/Folder/Subfolder", name: "Subfolder", subdirectory: ["Subfolder"],
+            )
+            try backend.addFilesFavorite(folder)
+            try backend.addFavorite(later, alias: " Later ")
+            let picked = try #require(backend.personalFavorites.dropFirst().first)
+            guard case let .files(id) = picked else {
+                Issue.record("Expected a Files favorite after the existing local favorite")
+                return
+            }
+            #expect(backend.personalFavorites == [.local(local), .files(id), .local(later)])
+            try backend.setFilesFavoriteAlias("Pinned", for: id)
+            let initialOrder = backend.personalFavorites
+            let originalOrder = [.local(later), .files(id), .local(local)] as [PersonalFavoriteID]
+            #expect(try backend.setPersonalFavoriteOrder(originalOrder, replacing: initialOrder))
+            #expect(try !backend.setPersonalFavoriteOrder(initialOrder, replacing: initialOrder))
+
+            let restored = make()
+            #expect(restored.personalFavorites == originalOrder)
+            #expect(restored.favoriteAlias(later) == "Later")
+            #expect(restored.filesFavorite(id)?.alias == "Pinned")
+            #expect(restored.filesFavorite(id)?.bookmark == folder.bookmark)
+            #expect(restored.filesFavorite(id)?.scopePath == "/provider/Folder")
+
+            try restored.setFavorite(later, included: false)
+            try restored.setFavorite(later, included: true)
+            #expect(restored.personalFavorites == [.files(id), .local(local), .local(later)])
+            try restored.removeFilesFavorite(id)
+            #expect(make().personalFavorites == [.local(local), .local(later)])
+            #expect(make().filesFavorite(id) == nil)
+        }
+    }
+
+    @Test
+    func `Unreadable Files bookmarks leave ordinary preferences writable in both stores`() throws {
+        try withDefaults { defaults in
+            let path = try ServicePath("/var/mobile/Documents")
+            let raw = Data(#"{"folders":17,"order":[]}"#.utf8)
+            defaults.set(["/var/mobile/Documents"], forKey: "favorites")
+            defaults.set(raw, forKey: "filesFavorites")
+            let original = LocalFilePreferences(files: FileBackendPreferences(favorites: [path]))
+            var container = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+            container["filesFavorites"] = try JSONSerialization.jsonObject(with: raw)
+            defaults.set(try JSONSerialization.data(withJSONObject: container), forKey: "container")
+
+            for key in [nil, "container"] as [String?] {
+                let store = LocalPreferencesDefaults(defaults: defaults, containerKey: key)
+                let backend = LocalFileBackend(access: LocalFileService(), storage: store)
+                #expect(backend.loadFailure == nil)
+                #expect(backend.preferences.hasUnreadableFilesFavorites)
+                #expect(backend.favorites == [path])
+                try backend.setShowsHidden(true)
+                #expect(try store.load()?.files.showsHidden == true)
+                #expect(try store.load()?.hasUnreadableFilesFavorites == true)
+                let folder = FilesFolderFavorite(bookmark: Data([1]), path: "/provider/Other", name: "Other")
+                #expect(throws: CocoaError.self) { try backend.addFilesFavorite(folder) }
+                if key == nil {
+                    #expect(defaults.data(forKey: "filesFavorites") == raw)
+                }
+                try backend.resetUnreadableFilesFavorites()
+                try backend.addFilesFavorite(folder)
+                #expect(try store.load()?.filesFavorites?.folders.values.first == folder)
+                #expect(try store.load()?.files.favorites == [path])
+                #expect(try store.load()?.hasUnreadableFilesFavorites == false)
+            }
+        }
+    }
+
+    @Test
+    func `A bookmarked location and its native alias share one personal favorite`() throws {
+        try withDefaults { defaults in
+            let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let folder = base.appendingPathComponent("Folder", isDirectory: true)
+            let alias = base.appendingPathComponent("Alias", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: base) }
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+            let backend = LocalFileBackend(access: LocalFileService(), storage: LocalPreferencesDefaults(defaults: defaults))
+            let local = try ServicePath(alias.path)
+            let selected = FilesFolderFavorite(bookmark: Data([1]), path: folder.path, name: "Folder")
+            try backend.addFilesFavorite(selected)
+            guard case let .files(id) = backend.personalFavoriteID(forAbsolute: alias.path) else {
+                Issue.record("Expected the stored Files favorite")
+                return
+            }
+            try backend.setFavorite(local, included: true)
+            #expect(!backend.isFavorite(local))
+            #expect(throws: CocoaError.self) { try backend.addFavorite(local, alias: "") }
+            #expect(throws: CocoaError.self) { try backend.addFilesFavorite(selected) }
+            try backend.removeFilesFavorite(id)
+            try backend.addFavorite(local, alias: "")
+            #expect(throws: CocoaError.self) { try backend.addFilesFavorite(selected) }
+            #expect(backend.personalFavoriteID(forAbsolute: folder.path) == .local(local))
+        }
+    }
+
+    @Test
     func `Nothing stored loads as nothing chosen, not as empty`() throws {
         try withDefaults { defaults in
             let loaded = try LocalPreferencesDefaults(defaults: defaults).load()

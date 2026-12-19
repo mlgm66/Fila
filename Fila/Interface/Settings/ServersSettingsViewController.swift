@@ -1,7 +1,6 @@
 import AlertController
 import FilaBackendKit
 import FilaBackendUI
-import Then
 import UIKit
 
 /// Settings › Servers: every saved remote backend, grouped by the module
@@ -141,7 +140,7 @@ final class ServersSettingsViewController: UITableViewController {
     /// own Cancel and Save, so it cannot be pushed onto this stack.
     private func presentSetup(_ setup: BackendConnectionSetup, editing id: BackendID?) {
         guard let screen = setup.makeScreen(id) as? UIViewController else { return }
-        presentAsFormSheet(screen)
+        presentAsSheet(screen)
     }
 
     private func confirmRemoval(of id: BackendID, through setup: BackendConnectionSetup) {
@@ -163,7 +162,7 @@ final class ServersSettingsViewController: UITableViewController {
                     }
                 }
             }
-        }
+        }.withFilledAlertButtons()
         present(alert, animated: true)
     }
 }

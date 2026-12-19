@@ -155,7 +155,6 @@ struct StressHuntFileFormatTests {
             let name = Self.names.randomElement(using: &random)!
             _ = FileFormat.detect(head: head, name: name)
             _ = FileFormat.detect(name: name)
-            _ = FileFormat.documentMIMEType(name: name)
         }
     }
 

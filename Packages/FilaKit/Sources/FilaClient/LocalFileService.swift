@@ -82,19 +82,13 @@ public final class LocalFileService: LocalFileAccess, @unchecked Sendable {
     /// Whether this service built its streams, and so ends them when it goes.
     private let ownsStreams: Bool
 
-    public var jobEvents: AsyncStream<JobUpdate> {
+    public var jobEvents: JobUpdates {
         streams.jobEvents
     }
 
     public var searchResults: AsyncStream<SearchUpdate> {
         streams.searchResults
     }
-
-    /// Set by `OperationCenter` through the contract and never read here:
-    /// there is no connection to lose, and a job cannot die with one. If
-    /// this ever grows a reader it needs a lock — the class is
-    /// `@unchecked Sendable`.
-    public var onLinkLost: (@Sendable () -> Void)?
 
     /// Probed once, when this service is built, rather than per handshake: it
     /// is a syscall and a log line, the answer cannot change while the process
@@ -220,7 +214,19 @@ public final class LocalFileService: LocalFileAccess, @unchecked Sendable {
     }
 
     public func replaceItem(at target: String, withTemporary temporary: String) async throws {
-        try await run("replace \(target)") { try self.operations.replaceItem(at: target, withTemporary: temporary) }
+        try await run("replace \(target)") {
+            _ = try self.operations.replaceItem(at: target, withTemporary: temporary)
+        }
+    }
+
+    public func replaceItemWithBackup(
+        at target: String, withTemporary temporary: String, expecting version: FileVersion,
+    ) async throws -> FileReplacement {
+        try await run("replaceWithBackup \(target)") {
+            guard let result = try self.operations.replaceItem(at: target, withTemporary: temporary, keepingBackupOf: version)
+            else { throw FilaFailure(errno: EIO, path: temporary) }
+            return result
+        }
     }
 
     public func mountPoints() async throws -> [MountPoint] {
@@ -236,9 +242,10 @@ public final class LocalFileService: LocalFileAccess, @unchecked Sendable {
         try await run("xattr \(name) \(path)") { try self.operations.extendedAttribute(name, at: path) }
     }
 
-    public func startJob(_ job: JobRequest) async throws -> UInt64 {
+    public func startJob(_ job: JobRequest) async throws -> LocalJobID {
         try await run("startJob \(job.kind)") {
             let identifier = self.nextJobIdentifier
+            let id = LocalJobID(identifier, generation: 0)
             self.nextJobIdentifier &+= 1
 
             let work: any RunningJob = job.kind.isArchive
@@ -257,9 +264,9 @@ public final class LocalFileService: LocalFileAccess, @unchecked Sendable {
             let lane = job.kind == .search ? self.searchQueue : self.jobQueue
             lane.async {
                 let outcome = work.run { progress in
-                    self.streams.yield(JobUpdate(identifier: identifier, event: .progress(progress)))
+                    self.streams.yield(.event(id, .progress(progress)))
                 } matches: { batch in
-                    self.streams.yield(SearchUpdate(identifier: identifier, batch: batch))
+                    self.streams.yield(SearchUpdate(identifier: id, batch: batch))
                 } note: { line in
                     FilaLog.warning("job \(identifier): \(line)")
                 }
@@ -267,18 +274,19 @@ public final class LocalFileService: LocalFileAccess, @unchecked Sendable {
                     FilaLog.level(for: outcome.code),
                     "job \(identifier) \(outcome.path ?? "-") \(FilaLog.describe(outcome))",
                 )
-                self.streams.yield(JobUpdate(identifier: identifier, event: .completed(outcome, skipped: work.skippedItems)))
+                self.streams.yield(.event(id, .completed(outcome, skipped: work.skippedItems)))
                 // Dropped after the completion is out, so a cancel that arrives
                 // in between still finds the job rather than silently doing
                 // nothing.
                 self.queue.async { self.jobs[identifier] = nil }
             }
-            return identifier
+            return id
         }
     }
 
-    public func cancelJob(_ identifier: UInt64) async throws {
-        try await run("cancelJob \(identifier)") { self.jobs[identifier]?.cancel() }
+    public func cancelJob(_ identifier: LocalJobID) async throws {
+        guard identifier.generation == 0 else { return }
+        try await run("cancelJob \(identifier.number)") { self.jobs[identifier.number]?.cancel() }
     }
 
     /// There is no daemon, so there is no daemon log. The app's own lines are

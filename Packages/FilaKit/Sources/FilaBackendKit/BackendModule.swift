@@ -228,7 +228,11 @@ public enum BackendModuleError: Error, Equatable, CustomStringConvertible {
         case let .contractMismatch(found):
             "contract \(found), host is \(FilaBackendKit.contractVersion)"
         case let .versionMismatch(module, host):
-            "module version \(module) differs from host \(host)"
+            if module == host {
+                "module build differs from host for version \(host)"
+            } else {
+                "module version \(module) differs from host \(host)"
+            }
         case let .entryClassMissing(name):
             "entry class \(name) not found"
         case let .entryClassForeign(name):

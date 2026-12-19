@@ -11,14 +11,19 @@ public enum PropertyListBudget {
         do {
             object = try PropertyListSerialization.propertyList(from: data, options: [], format: &format)
         } catch {
-            throw FormatFailure.damaged(String(localized: "its contents could not be read", bundle: .module))
+            throw FormatFailure.damaged(.unreadableContents)
         }
         try validate(object)
         return object
     }
 
-    public static func serialize(_ object: Any, format: PropertyListSerialization.PropertyListFormat) throws -> Data {
+    public static func serialize(
+        _ object: Any,
+        format: PropertyListSerialization.PropertyListFormat,
+        openStep: OpenStepPropertyList? = nil,
+    ) throws -> Data {
         try validate(object)
+        if format == .openStep { return try (openStep ?? OpenStepPropertyList()).encode(object) }
         let data = try PropertyListSerialization.data(fromPropertyList: object, format: format, options: 0)
         guard data.count <= PreviewLimits.textByteCount else {
             throw FormatFailure.tooLarge(byteCount: Int64(data.count), limit: PreviewLimits.textByteCount)
@@ -29,9 +34,7 @@ public enum PropertyListBudget {
     public static func validate(_ object: Any) throws {
         var remainingNodes = 100_000
         var remainingBytes = PreviewLimits.textByteCount
-        let tooManyValues = FormatFailure.unsupported(
-            String(localized: "a property list this large or this deeply nested", bundle: .module),
-        )
+        let tooManyValues = FormatFailure.unsupported(.propertyListTooComplex)
         func consume(_ count: Int) throws {
             guard count <= remainingBytes else {
                 throw FormatFailure.tooLarge(

@@ -34,12 +34,6 @@ extension UIViewController {
         present(viewController, animated: true)
     }
 
-    /// The same sheet; the name survives for the callers that asked for
-    /// the form sheet by name.
-    func presentAsFormSheet(_ viewController: UIViewController) {
-        presentAsSheet(viewController)
-    }
-
     /// Only a presented root needs Close. Pushed screens keep the native Back.
     func installModalDoneButton() {
         navigationItem.backButtonDisplayMode = .minimal

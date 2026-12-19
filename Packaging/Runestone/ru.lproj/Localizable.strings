@@ -1,0 +1,5 @@
+"menu.item_title.replace" = "Заменить";
+"undo.action_name.move_lines_down" = "Перемещение строк вниз";
+"undo.action_name.move_lines_up" = "Перемещение строк вверх";
+"undo.action_name.replace_all" = "Замена всех вхождений";
+"undo.action_name.typing" = "Ввод текста";

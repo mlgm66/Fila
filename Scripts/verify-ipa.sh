@@ -51,7 +51,7 @@ app="$payload_root/Payload/Fila.app"
 info="$app/Info.plist"
 plist_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$info" 2>/dev/null || true; }
 
-expect "CFBundleIdentifier" "$(plist_value CFBundleIdentifier)" "wiki.qaq.fila"
+expect "CFBundleIdentifier" "$(plist_value CFBundleIdentifier)" "com.mlgm.fila"
 expect "CFBundleShortVersionString" "$(plist_value CFBundleShortVersionString)" "$version"
 
 # The icon is two halves and shipping one of them shows a blank tile: actool

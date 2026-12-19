@@ -55,10 +55,6 @@ public struct BackendHostVersion: Equatable, Sendable {
         else { return nil }
         self.init(shortVersion: short, buildVersion: build)
     }
-
-    var description: String {
-        "\(shortVersion) (\(buildVersion))"
-    }
 }
 
 /// Finds the backend modules dyld already loaded and activates them.
@@ -133,8 +129,8 @@ public enum BackendModuleDiscovery {
         )
         guard moduleVersion == hostVersion else {
             throw BackendModuleError.versionMismatch(
-                module: moduleVersion.description,
-                host: hostVersion.description,
+                module: moduleVersion.shortVersion,
+                host: hostVersion.shortVersion,
             )
         }
         let identity = BackendModuleIdentity(

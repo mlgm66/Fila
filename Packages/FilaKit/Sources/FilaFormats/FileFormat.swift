@@ -7,19 +7,21 @@ import UniformTypeIdentifiers
 /// filesystem half the interesting files have no extension at all — a Mach-O
 /// binary in `/usr/libexec`, a binary plist named `com.apple.something`, a
 /// launchd job with a `.plist` that is XML this week and binary the next.
-public enum FileFormat: Sendable, Hashable, CaseIterable {
+public enum FileFormat: String, Sendable, Hashable, CaseIterable {
     case propertyList
     case machO
     case archive
+    case assetCatalog
     case image
     case audio
     case video
     case pdf
-    /// An Office, iWork or RTF document: something WebKit converts and draws.
-    /// The only format that needs its extension as well as its bytes — see
-    /// `detect(head:name:)` and `documentMIMEType(name:)`.
+    case font
+    /// Office、iWork 和 RTF 通过系统文档预览打开。
     case document
     case sqlite
+    case html
+    case records
     case text
     /// Binary content without a dedicated viewer.
     case binary
@@ -37,7 +39,7 @@ public enum FileFormat: Sendable, Hashable, CaseIterable {
     public static func detect(head: Data, name: String) -> FileFormat {
         let head = Data(head.prefix(detectionByteCount))
         if let document = documentTypes[extensionOf(name)] {
-            if head.isEmpty || head.starts(with: document.container.signature) {
+            if head.isEmpty || head.starts(with: document.signature) {
                 return .document
             }
             return signatureMatch(head) ?? (hasBinaryControls(head) ? .binary : .text)
@@ -45,14 +47,25 @@ public enum FileFormat: Sendable, Hashable, CaseIterable {
         if let signature = signatureMatch(head) {
             return signature
         }
-        return extensionMatch(name) ?? (hasBinaryControls(head) ? .binary : .text)
-    }
-
-    /// The MIME type a document is served to WebKit under, or nil for a name
-    /// that is not a document. WebKit converts only the types it recognises
-    /// by MIME, so this table is the whole of what `.document` means.
-    public static func documentMIMEType(name: String) -> String? {
-        documentTypes[extensionOf(name)]?.mimeType
+        if extensionOf(name) == "car", !head.isEmpty {
+            if head.starts(with: "BOMStore".utf8) {
+                return .assetCatalog
+            }
+            return hasBinaryControls(head) ? .binary : .text
+        }
+        if extensionOf(name) == "ts", head.count > 376,
+           head[0] == 0x47, head[188] == 0x47, head[376] == 0x47
+        {
+            return .video
+        }
+        let named = extensionMatch(name)
+        if named == .font, FontPreview.hasWebFontHeader(head) {
+            return .binary
+        }
+        if !head.isEmpty, named == .machO || ["elf", "so", "wasm"].contains(extensionOf(name)) {
+            return hasBinaryControls(head) ? .binary : .text
+        }
+        return named ?? (hasBinaryControls(head) ? .binary : .text)
     }
 
     /// What the name alone says: nil for a missing or unknown extension,
@@ -64,6 +77,10 @@ public enum FileFormat: Sendable, Hashable, CaseIterable {
     /// How many bytes `detect` wants. Reading more is waste; reading fewer
     /// misses the longest signature.
     public static let detectionByteCount = 512
+
+    public static func hasCAFHeader(_ head: Data) -> Bool {
+        head.count >= 8 && head.starts(with: "caff\0\u{1}".utf8)
+    }
 }
 
 private func signatureMatch(_ head: Data) -> FileFormat? {
@@ -81,6 +98,9 @@ private func signatureMatch(_ head: Data) -> FileFormat? {
     if hasPrefix([0x25, 0x50, 0x44, 0x46]) {
         return .pdf
     } // "%PDF"
+    if FontPreview.hasOutlineHeader(head) {
+        return .font
+    }
     if hasPrefix([0x50, 0x4B, 0x03, 0x04]) || hasPrefix([0x50, 0x4B, 0x05, 0x06]) {
         return .archive
     } // zip
@@ -122,6 +142,9 @@ private func signatureMatch(_ head: Data) -> FileFormat? {
     if hasPrefix([0x47, 0x49, 0x46, 0x38]) {
         return .image
     } // gif
+    if FileFormat.hasCAFHeader(head) {
+        return .audio
+    }
     // Mach-O, thin and fat, both byte orders.
     for magic in [
         [0xCF, 0xFA, 0xED, 0xFE], [0xCE, 0xFA, 0xED, 0xFE],
@@ -145,60 +168,49 @@ private func signatureMatch(_ head: Data) -> FileFormat? {
     return nil
 }
 
-private struct DocumentType {
-    /// What a document's first bytes are. The container is the evidence;
-    /// the extension says which document inside it.
-    enum Container {
-        case zip
-        case compoundFile
-        case rtf
+private enum DocumentContainer {
+    case zip
+    case compoundFile
+    case rtf
 
-        var signature: [UInt8] {
-            switch self {
-            case .zip: [0x50, 0x4B, 0x03, 0x04]
-            case .compoundFile: [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
-            case .rtf: Array("{\\rtf".utf8)
-            }
+    var signature: [UInt8] {
+        switch self {
+        case .zip: [0x50, 0x4B, 0x03, 0x04]
+        case .compoundFile: [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+        case .rtf: Array("{\\rtf".utf8)
         }
     }
-
-    let mimeType: String
-    let container: Container
 }
 
-/// Every extension WebKit's document conversion accepts, with the MIME type
-/// it accepts it under. The types are the ones `QLPreviewGetSupportedMIMETypes`
-/// reports; each family was rendered on the simulator before it was listed.
-/// Written out rather than asked of `UTType`, which has no MIME type for the
-/// iWork formats and may lack the macro-enabled ones on an older system.
-/// An iWork document saved as a folder is not here: one descriptor cannot
-/// carry a folder, and a folder is never detected as a file anyway.
-private let documentTypes: [String: DocumentType] = [
-    "doc": DocumentType(mimeType: "application/msword", container: .compoundFile),
-    "dot": DocumentType(mimeType: "application/msword", container: .compoundFile),
-    "docx": DocumentType(mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", container: .zip),
-    "dotx": DocumentType(mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.template", container: .zip),
-    "docm": DocumentType(mimeType: "application/vnd.ms-word.document.macroenabled.12", container: .zip),
-    "xls": DocumentType(mimeType: "application/vnd.ms-excel", container: .compoundFile),
-    "xlt": DocumentType(mimeType: "application/vnd.ms-excel", container: .compoundFile),
-    "xla": DocumentType(mimeType: "application/vnd.ms-excel", container: .compoundFile),
-    "xlsx": DocumentType(mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", container: .zip),
-    "xltx": DocumentType(mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.template", container: .zip),
-    "xlsm": DocumentType(mimeType: "application/vnd.ms-excel.sheet.macroenabled.12", container: .zip),
-    "xltm": DocumentType(mimeType: "application/vnd.ms-excel.template.macroenabled.12", container: .zip),
-    "ppt": DocumentType(mimeType: "application/vnd.ms-powerpoint", container: .compoundFile),
-    "pps": DocumentType(mimeType: "application/vnd.ms-powerpoint", container: .compoundFile),
-    "pot": DocumentType(mimeType: "application/vnd.ms-powerpoint", container: .compoundFile),
-    "pptx": DocumentType(mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation", container: .zip),
-    "ppsx": DocumentType(mimeType: "application/vnd.openxmlformats-officedocument.presentationml.slideshow", container: .zip),
-    "potx": DocumentType(mimeType: "application/vnd.openxmlformats-officedocument.presentationml.template", container: .zip),
-    "pptm": DocumentType(mimeType: "application/vnd.ms-powerpoint.presentation.macroenabled.12", container: .zip),
-    "ppsm": DocumentType(mimeType: "application/vnd.ms-powerpoint.slideshow.macroenabled.12", container: .zip),
-    "potm": DocumentType(mimeType: "application/vnd.ms-powerpoint.template.macroenabled.12", container: .zip),
-    "pages": DocumentType(mimeType: "application/vnd.iwork.pages.archive", container: .zip),
-    "numbers": DocumentType(mimeType: "application/vnd.iwork.numbers.archive", container: .zip),
-    "key": DocumentType(mimeType: "application/vnd.iwork.keynote.archive", container: .zip),
-    "rtf": DocumentType(mimeType: "application/rtf", container: .rtf),
+/// 签名确定封装格式，扩展名确定文档类型。
+private let documentTypes: [String: DocumentContainer] = [
+    "doc": .compoundFile,
+    "dot": .compoundFile,
+    "docx": .zip,
+    "dotx": .zip,
+    "docm": .zip,
+    "dotm": .zip,
+    "xls": .compoundFile,
+    "xlt": .compoundFile,
+    "xla": .compoundFile,
+    "xlsx": .zip,
+    "xltx": .zip,
+    "xlsm": .zip,
+    "xlsb": .zip,
+    "xltm": .zip,
+    "ppt": .compoundFile,
+    "pps": .compoundFile,
+    "pot": .compoundFile,
+    "pptx": .zip,
+    "ppsx": .zip,
+    "potx": .zip,
+    "pptm": .zip,
+    "ppsm": .zip,
+    "potm": .zip,
+    "pages": .zip,
+    "numbers": .zip,
+    "key": .zip,
+    "rtf": .rtf,
 ]
 
 private func extensionOf(_ name: String) -> String {
@@ -212,22 +224,13 @@ private func extensionMatch(_ name: String) -> FileFormat? {
     if documentTypes[ext] != nil {
         return .document
     }
+    if let association = FileAssociation.matching(name) {
+        return association.suggestedFormat
+    }
     switch ext {
-    case "plist", "strings", "entitlements": return .propertyList
-    case "zip", "ipa", "deb", "tar", "gz", "tgz", "xz", "txz", "bz2", "tbz", "7z",
-         "rar", "zst", "lz4", "lzma", "xar", "cpio", "iso", "cab", "lha", "lzh", "a": return .archive
-    case "png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "tiff", "bmp", "icns": return .image
-    case "mp3", "m4a", "aac", "wav", "aiff", "caf", "flac": return .audio
-    case "mp4", "mov", "m4v", "mkv", "avi": return .video
-    case "pdf": return .pdf
-    case "db", "sqlite", "sqlite3": return .sqlite
-    // The system calls `.bin` MacBinary, which conforms to archive. On this
-    // device it is firmware or a raw dump, and the archive browser would
-    // show it as an empty archive or a failure; a real archive inside one
-    // is still found by its signature first.
-    case "bin": return .binary
-    case "txt", "md", "json", "log", "sh", "conf", "cfg", "ini", "yml", "yaml", "c", "h", "m",
-         "mm", "swift", "js", "py", "rb", "html", "css", "xml", "caml", "pl", "list": return .text
+    case "avif": return .image
+    case "mkv", "avi": return .video
+    case "caml": return .text
     default: break
     }
 

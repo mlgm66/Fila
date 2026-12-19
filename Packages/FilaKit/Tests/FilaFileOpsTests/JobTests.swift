@@ -4,23 +4,13 @@ import Darwin
 import Foundation
 import Testing
 
-/// The mount point of the volume the scratch directory lives on. The trash the
-/// daemon uses is `<mount point>/.fila-trash`, and the tests below have to
-/// look in the same place the production code chose.
-let filaScratchMountPoint: String = {
+private let trashScratchRoot = ProcessInfo.processInfo.environment["FILA_JOB_TEST_VOLUME"] ?? "/private/tmp"
+private let trashMount: String? = {
     var volume = statfs()
-    guard statfs("/private/tmp", &volume) == 0 else { return "/" }
-    return filaText(volume.f_mntonname)
+    guard statfs(trashScratchRoot, &volume) == 0 else { return nil }
+    let mount = filaText(volume.f_mntonname)
+    return access(mount, W_OK) == 0 ? mount : nil
 }()
-
-/// Whether an ordinary user may create the trash at that mount point. True on a
-/// normal Mac, where `/private/tmp` lives on the writable Data volume; false for
-/// a user who is not in `admin`. Read-only on purpose: deciding whether to run a
-/// test must not itself leave a directory behind at a volume root.
-let filaTrashIsReachable = access(filaScratchMountPoint, W_OK) == 0
-
-/// The scratch volume's trash.
-let filaTrashDirectory = FilaTrash.directory(under: filaScratchMountPoint)
 
 /// Whether `/` is mounted read-only, as the sealed system volume of a current
 /// Mac is: the one read-only folder every test host has without attaching an
@@ -30,21 +20,6 @@ let filaVolumeRootIsReadOnly: Bool = {
     return statfs("/", &volume) == 0 && volume.f_flags & UInt32(MNT_RDONLY) != 0
 }()
 
-/// Takes back what the test put in the shared trash, and the directory with
-/// it when it is empty — this is a real trash on the developer's own machine
-/// and a test has no business accumulating in it.
-func emptyTestTrash(_ names: [String]) {
-    for name in names {
-        unlink(filaTrashDirectory + "/" + name)
-    }
-    rmdir(filaTrashDirectory)
-}
-
-/// Serialized because two of these tests share one directory that cannot be
-/// made unique: the trash is `<mount point>/.fila-trash` and the production
-/// code picks it, not the test. Run in parallel, one test's cleanup `rmdir`s
-/// the directory the other is mid-delete into, and the failure lands on
-/// whichever test lost the race — roughly one run in five.
 @Suite("Jobs", .serialized)
 struct JobTests {
     let scratch = Scratch()
@@ -108,7 +83,258 @@ struct JobTests {
             destination: scratch.path("destination"),
         ))
         #expect(outcome.systemError == EEXIST)
+        #expect(outcome.reason == .destinationExists)
         #expect(metadata(of: scratch.path("destination/payload.txt"))?.st_size == 5)
+    }
+
+    @Test
+    func `Incoming moves keep both existing files and same named arrivals`() throws {
+        scratch.directory("destination")
+        scratch.directory("first")
+        scratch.directory("second")
+        let destination = scratch.path("destination")
+        let existing = scratch.file("destination/q.sh", contents: "original")
+        let first = scratch.file("first/q.sh", contents: "incoming 1")
+        let second = scratch.file("second/q.sh", contents: "incoming 2")
+
+        for (index, source) in [first, second].enumerated() {
+            let result = run(JobRequest(kind: .move, sources: [source], destination: destination, keepBoth: true))
+            let published = try #require(result.path)
+            #expect(result.code == .success)
+            #expect(FilaPath.name(of: published) == "q(\(index + 1)).sh")
+            #expect(try String(contentsOfFile: published, encoding: .utf8) == "incoming \(index + 1)")
+            #expect(!exists(source))
+        }
+        #expect(try String(contentsOfFile: existing, encoding: .utf8) == "original")
+    }
+
+    @Test
+    func `Keep both respects dangling links and keeps external sources intact`() throws {
+        scratch.directory("destination")
+        let source = scratch.file("q.sh", contents: "incoming")
+        let occupied = scratch.link("destination/q.sh", to: "missing")
+        let request = JobRequest(kind: .copy, sources: [source], destination: scratch.path("destination"), keepBoth: true)
+        let result = run(request)
+        let published = try #require(result.path)
+        #expect(result.code == .success)
+        #expect(FilaPath.name(of: published) == "q(1).sh")
+        #expect(try String(contentsOfFile: source, encoding: .utf8) == "incoming")
+        #expect(metadata(of: occupied).map { FileKind(modeBits: $0.st_mode) } == .symbolicLink)
+        #expect(run(JobRequest(kind: .move, sources: [published], destination: scratch.path("destination"), keepBoth: true)).path == published)
+    }
+
+    @Test
+    func `Copy within the same directory can publish a numbered copy`() throws {
+        let source = scratch.file("file.txt", contents: "original")
+        scratch.file("file(1).txt", contents: "previous copy")
+        let request = JobRequest(kind: .copy, sources: [source], destination: scratch.path(""))
+        #expect(run(request).reason == .sameLocation)
+        var renamed = request
+        renamed.keepBoth = true
+        let outcome = run(renamed)
+        #expect(outcome.code == .success)
+        #expect(FilaPath.name(of: try #require(outcome.path)) == "file(2).txt")
+        #expect(try String(contentsOfFile: source, encoding: .utf8) == "original")
+        #expect(try String(contentsOfFile: scratch.path("file(2).txt"), encoding: .utf8) == "original")
+    }
+
+    @Test(arguments: [FilaJobKind.copy, .move])
+    func `Merge keeps destination-only items and replaces matching files recursively`(_ kind: FilaJobKind) throws {
+        scratch.directory("source/project/sub")
+        scratch.directory("target/project/sub")
+        scratch.file("source/project/sub/report.txt", contents: "new")
+        scratch.file("source/project/cover.png", contents: "added")
+        scratch.file("target/project/sub/report.txt", contents: "old")
+        scratch.file("target/project/sub/notes.txt", contents: "keep")
+        let source = scratch.path("source/project")
+        let result = run(JobRequest(kind: kind, sources: [source], destination: scratch.path("target"), folderConflict: .merge))
+        #expect(result.code == .success)
+        #expect(exists(source) == (kind == .copy))
+        #expect(try String(contentsOfFile: scratch.path("target/project/sub/report.txt"), encoding: .utf8) == "new")
+        #expect(try String(contentsOfFile: scratch.path("target/project/sub/notes.txt"), encoding: .utf8) == "keep")
+        #expect(exists(scratch.path("target/project/cover.png")))
+    }
+
+    @Test
+    func `Merge detects incompatible child kinds before writing`() throws {
+        scratch.directory("source/project/sub")
+        scratch.directory("target/project/sub")
+        scratch.directory("target/project/sub/conflict")
+        scratch.file("source/project/sub/conflict", contents: "file")
+        scratch.file("source/project/new.txt", contents: "new")
+        let source = scratch.path("source/project")
+        let result = run(JobRequest(kind: .move, sources: [source], destination: scratch.path("target"), folderConflict: .merge))
+        #expect(result.reason == .differentItemKinds)
+        #expect(FilaPath.name(of: try #require(result.path)) == "conflict")
+        #expect(!exists(scratch.path("target/project/new.txt")))
+        #expect(exists(scratch.path("source/project/new.txt")))
+    }
+
+    @Test(arguments: [FilaJobKind.copy, .move])
+    func `Merging a hard link keeps the destination inode`(_ kind: FilaJobKind) throws {
+        scratch.directory("source/project/sub")
+        scratch.directory("target/project/sub")
+        let shared = scratch.file("source/project/sub/shared.txt", contents: "same inode")
+        let destination = scratch.path("target/project/sub/shared.txt")
+        try #require(link(shared, destination) == 0)
+        scratch.file("source/project/new.txt", contents: "added")
+        let original = try #require(metadata(of: shared))
+        let source = scratch.path("source/project")
+        let result = run(JobRequest(kind: kind, sources: [source], destination: scratch.path("target"), folderConflict: .merge))
+        #expect(result.code == .success)
+        #expect(exists(source) == (kind == .copy))
+        #expect(metadata(of: destination)?.st_ino == original.st_ino)
+        #expect(try String(contentsOfFile: destination, encoding: .utf8) == "same inode")
+        #expect(exists(scratch.path("target/project/new.txt")))
+    }
+
+    @Test(arguments: [FilaJobKind.copy, .move])
+    func `Replacing a nonempty folder installs the incoming tree and keeps a backup`(_ kind: FilaJobKind) throws {
+        scratch.directory("source/folder")
+        scratch.directory("target/folder")
+        scratch.file("source/folder/new.txt", contents: "incoming")
+        scratch.file("target/folder/old.txt", contents: "previous")
+        let occupied = scratch.file("target/folder.bak", contents: "unrelated backup")
+        let source = scratch.path("source/folder")
+        let originalInode = try #require(metadata(of: source)?.st_ino)
+        let displacedInode = try #require(metadata(of: scratch.path("target/folder"))?.st_ino)
+        let result = run(JobRequest(kind: kind, sources: [source], destination: scratch.path("target"), folderConflict: .replace))
+        #expect(result.code == .success)
+        #expect(exists(source) == (kind == .copy))
+        if kind == .move {
+            #expect(metadata(of: scratch.path("target/folder"))?.st_ino == originalInode)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path("target/folder")) == ["new.txt"])
+        #expect(result.recoveryPaths == [scratch.path("target/folder.2.bak")])
+        #expect(metadata(of: scratch.path("target/folder.2.bak"))?.st_ino == displacedInode)
+        #expect(try String(contentsOfFile: scratch.path("target/folder.2.bak/old.txt"), encoding: .utf8) == "previous")
+        #expect(try String(contentsOfFile: occupied, encoding: .utf8) == "unrelated backup")
+    }
+
+    @Test
+    func `Replacing a folder preserves a destination changed during staging`() throws {
+        scratch.directory("source/folder")
+        scratch.directory("target/folder")
+        scratch.file("source/folder/new.txt", contents: "incoming")
+        scratch.file("target/folder/old.txt", contents: "previous")
+        let source = scratch.path("source/folder")
+        let latePath = scratch.path("target/folder/late.txt")
+        let request = JobRequest(kind: .copy, sources: [source], destination: scratch.path("target"), folderConflict: .replace)
+        let result = run(request) { _ in
+            if !exists(latePath) { scratch.file("target/folder/late.txt", contents: "added during copy") }
+        }
+        #expect(result.systemError == ESTALE)
+        #expect(exists(latePath))
+        #expect(exists(scratch.path("target/folder/old.txt")))
+        #expect(!exists(scratch.path("target/folder/new.txt")))
+    }
+
+    @Test(arguments: [FilaJobKind.copy, .move])
+    func `The displaced backup retains nested additions and edits made during replacement`(_ kind: FilaJobKind) throws {
+        scratch.directory("source/folder")
+        scratch.directory("target/folder/nested")
+        scratch.file("source/folder/new.txt", contents: "incoming")
+        let prior = scratch.file("target/folder/nested/prior.txt", contents: "previous")
+        let target = scratch.path("target/folder")
+        let expected = FileVersion(try #require(metadata(of: target)))
+        let request = JobRequest(kind: kind, sources: [scratch.path("source/folder")], destination: scratch.path("target"), folderConflict: .replace)
+        var edited = false
+        let result = run(request) { _ in
+            guard !edited else { return }
+            edited = true
+            scratch.file("target/folder/nested/late.txt", contents: "new data in old folder")
+            do {
+                try "in-place write".write(toFile: prior, atomically: false, encoding: .utf8)
+                #expect(metadata(of: target).map(FileVersion.init) == expected)
+            } catch {
+                Issue.record("Could not change the isolated nested file: \(error)")
+            }
+        }
+        #expect(result.code == .success)
+        let backup = try #require(result.recoveryPaths.first)
+        #expect(try String(contentsOfFile: backup + "/nested/late.txt", encoding: .utf8) == "new data in old folder")
+        #expect(try String(contentsOfFile: backup + "/nested/prior.txt", encoding: .utf8) == "in-place write")
+        #expect(try String(contentsOfFile: target + "/new.txt", encoding: .utf8) == "incoming")
+    }
+
+    @Test(arguments: [FilaJobKind.copy, .move])
+    func `Folder replacement can only be cancelled before the commit`(_ kind: FilaJobKind) throws {
+        scratch.directory("source/folder")
+        scratch.directory("target/folder")
+        scratch.file("source/folder/new.txt", contents: "incoming")
+        let prior = scratch.file("target/folder/old.txt", contents: "previous")
+        let source = scratch.path("source/folder")
+        let destination = scratch.path("target")
+        let request = JobRequest(kind: kind, sources: [source], destination: destination, folderConflict: .replace)
+        let early = FileJob(request: request, operations: operations)
+        let cancelled = early.run { _ in early.cancel() }
+        #expect(cancelled.code == .cancelled)
+        #expect(exists(prior))
+        #expect(exists(source))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: destination) == ["folder"])
+
+        let late = FileJob(request: request, operations: operations)
+        var attempted = false
+        let completed = late.run { progress in
+            guard progress.isCommitting, !attempted else { return }
+            attempted = true
+            late.cancel()
+        }
+        #expect(attempted)
+        #expect(!late.isCancelled)
+        #expect(completed.code == .success)
+        #expect(exists(source) == (kind == .copy))
+        let backup = try #require(completed.recoveryPaths.first)
+        #expect(try String(contentsOfFile: backup + "/old.txt", encoding: .utf8) == "previous")
+    }
+
+    @Test
+    func `A published copy retains the previous folder if every backup name is occupied`() throws {
+        scratch.directory("source/folder")
+        scratch.directory("target/folder")
+        scratch.file("source/folder/new.txt", contents: "incoming")
+        scratch.file("target/folder/old.txt", contents: "previous")
+        for index in 1 ... 1000 {
+            scratch.file("target/" + filaBackupName("folder", index: index), contents: "occupied")
+        }
+        let target = scratch.path("target")
+        let request = JobRequest(kind: .copy, sources: [scratch.path("source/folder")], destination: target, folderConflict: .replace)
+        let result = run(request)
+        #expect(result.code == .success)
+        let backup = try #require(result.recoveryPaths.first)
+        #expect(FilaPath.name(of: backup).hasPrefix(".fila-copy-"))
+        #expect(FilaPath.directory(of: backup) == target)
+        #expect(try String(contentsOfFile: backup + "/old.txt", encoding: .utf8) == "previous")
+        #expect(try String(contentsOfFile: target + "/folder.bak", encoding: .utf8) == "occupied")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["FILA_JOB_TEST_VOLUME"] != nil))
+    func `Cross-volume replacement retains both originals at reported recovery paths`() throws {
+        let volume = try #require(ProcessInfo.processInfo.environment["FILA_JOB_TEST_VOLUME"])
+        let destination = Scratch(parent: volume)
+        scratch.directory("source/folder/nested")
+        destination.directory("folder/nested")
+        scratch.file("source/folder/nested/new.txt", contents: "incoming")
+        destination.file("folder/nested/old.txt", contents: "previous")
+        let source = scratch.path("source/folder")
+        let target = destination.path("folder")
+        try #require(metadata(of: source)?.st_dev != metadata(of: target)?.st_dev)
+        let request = JobRequest(kind: .move, sources: [source], destination: destination.root, folderConflict: .replace)
+        let job = FileJob(request: request, operations: operations)
+        var reportedCommit = false
+        let result = job.run { progress in
+            guard progress.isCommitting, !reportedCommit else { return }
+            reportedCommit = true
+            scratch.file("source/folder/nested/late.txt", contents: "updated after staging")
+            job.cancel()
+        }
+        #expect(reportedCommit)
+        #expect(result.code == .success)
+        #expect(!exists(source))
+        #expect(try String(contentsOfFile: target + "/nested/new.txt", encoding: .utf8) == "incoming")
+        #expect(result.recoveryPaths == [destination.path("folder.bak"), scratch.path("source/folder.bak")])
+        #expect(try String(contentsOfFile: destination.path("folder.bak/nested/old.txt"), encoding: .utf8) == "previous")
+        #expect(try String(contentsOfFile: scratch.path("source/folder.bak/nested/late.txt"), encoding: .utf8) == "updated after staging")
     }
 
     @Test
@@ -336,29 +562,39 @@ struct JobTests {
         #expect(exists(target))
     }
 
-    @Test(.enabled(if: filaTrashIsReachable))
+    @Test(.enabled(if: trashMount != nil))
     func `A delete to the trash moves the file there, keeps it, and notes where it came from`() throws {
-        defer { emptyTestTrash(["keepsake.txt"]) }
-        let doomed = scratch.file("keepsake.txt", contents: "recoverable")
-
+        let root = Scratch(parent: trashScratchRoot)
+        let name = "keepsake-\(UUID().uuidString).txt"
+        let doomed = root.file(name, contents: "recoverable")
+        let trashed = FilaTrash.directory(under: try #require(trashMount)) + "/" + name
+        try #require(!exists(trashed))
+        defer { unlink(trashed) }
         #expect(run(JobRequest(kind: .delete, sources: [doomed], useTrash: true)).code == .success)
         #expect(!exists(doomed))
-        #expect(metadata(of: filaTrashDirectory + "/keepsake.txt")?.st_size == 11)
-        #expect(try extendedAttribute(FilaTrash.originAttribute, at: filaTrashDirectory + "/keepsake.txt") == (FilaPath.canonical(doomed)))
+        #expect(metadata(of: trashed)?.st_size == 11)
+        #expect(try extendedAttribute(FilaTrash.originAttribute, at: trashed) == FilaPath.canonical(doomed))
     }
 
-    @Test(.enabled(if: filaTrashIsReachable))
-    func `Two deletes of one name both survive in the trash`() {
-        defer { emptyTestTrash(["same-name.txt", "same-name.txt-1"]) }
-        scratch.directory("first")
-        scratch.directory("second")
-        let one = scratch.file("first/same-name.txt", contents: "one")
-        let two = scratch.file("second/same-name.txt", contents: "twotwo")
-
+    @Test(.enabled(if: trashMount != nil))
+    func `Two deletes of one name both survive in the trash`() throws {
+        let root = Scratch(parent: trashScratchRoot)
+        root.directory("first")
+        root.directory("second")
+        let name = "same-name-\(UUID().uuidString).txt"
+        let one = root.file("first/" + name, contents: "one")
+        let two = root.file("second/" + name, contents: "twotwo")
+        let trashed = FilaTrash.directory(under: try #require(trashMount)) + "/" + name
+        try #require(!exists(trashed))
+        try #require(!exists(trashed + "-1"))
+        defer {
+            unlink(trashed)
+            unlink(trashed + "-1")
+        }
         #expect(run(JobRequest(kind: .delete, sources: [one], useTrash: true)).code == .success)
         #expect(run(JobRequest(kind: .delete, sources: [two], useTrash: true)).code == .success)
-        #expect(metadata(of: filaTrashDirectory + "/same-name.txt")?.st_size == 3)
-        #expect(metadata(of: filaTrashDirectory + "/same-name.txt-1")?.st_size == 6)
+        #expect(metadata(of: trashed)?.st_size == 3)
+        #expect(metadata(of: trashed + "-1")?.st_size == 6)
     }
 
     // MARK: - Cancellation

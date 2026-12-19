@@ -5,22 +5,18 @@ import UIKit
 /// One app: its artwork and identity, what the installation database says
 /// about it, and its containers. A container row pushes a browser, so Back
 /// returns here and then to the list.
-final class ApplicationDetailViewController: TabContentTableViewController, TabContentDecorationSource {
+final class ApplicationDetailViewController: TabContentTableViewController {
     private let app: InstalledApp
     private let backend: ApplicationBackend
-    private let root: PathBarView.Crumb
     private var bundle: Bundle {
         ApplicationBackend.bundle
     }
 
     private enum Section: Int { case header, details }
 
-    /// `root` is the list's own crumb; this screen draws it first and pops
-    /// back to the list from it.
-    init(app: InstalledApp, backend: ApplicationBackend, root: PathBarView.Crumb) {
+    init(app: InstalledApp, backend: ApplicationBackend) {
         self.app = app
         self.backend = backend
-        self.root = root
         super.init(style: .insetGrouped)
         title = app.name
         trailingNavigationItems = [UIBarButtonItem(
@@ -37,20 +33,6 @@ final class ApplicationDetailViewController: TabContentTableViewController, TabC
                 }
             },
         )]
-    }
-
-    // MARK: - Decoration
-
-    /// The catalogue, then this app with its artwork.
-    func decorationCrumbs(for _: TabContentViewController) -> [PathBarView.Crumb] {
-        [root, PathBarView.Crumb(title: app.name, target: app.bundleIdentifier, icon: icon)]
-    }
-
-    /// The only earlier crumb is the list.
-    func tabContent(_: TabContentViewController, didSelectDecorationCrumb _: PathBarView.Crumb) {
-        guard let navigation = navigationController,
-              let list = navigation.viewControllers.last(where: { $0 is ApplicationListViewController }) else { return }
-        navigation.popToViewController(list, animated: true)
     }
 
     static func title(of location: InstalledApp.Location) -> String {
@@ -73,7 +55,6 @@ final class ApplicationDetailViewController: TabContentTableViewController, TabC
         Task { [weak self, identifier = app.bundleIdentifier] in
             _ = await ApplicationArtworkCache.shared.icon(for: identifier)
             self?.tableView.reloadWithAnimation()
-            self?.reloadDecoration()
         }
     }
 

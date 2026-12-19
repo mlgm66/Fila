@@ -18,7 +18,7 @@
     /// Not protocol-specific: the backend is `any FileBackend` and every request
     /// is one the contract names. An SMB share and an FTP root would share this
     /// screen unchanged.
-    public final class FileServiceBrowserViewController: BackendListViewController<FileEntry>, TabContentDecorationSource {
+    public final class FileServiceBrowserViewController: BackendListViewController<FileEntry> {
         /// A snapshot larger than this is not downloaded for a look: the
         /// workspace is on the device's own storage and a preview is not a
         /// transfer the user asked to keep.
@@ -29,6 +29,8 @@
         private var visitRecorded = false
         private var truncationReported = false
         private var snapshotTask: Task<Void, Never>?
+        private var query = ""
+        private var appliedFoldersFirst: Bool?
         private let cell = UICollectionView.CellRegistration<BackendRowCell, FileEntry> { cell, _, entry in
             // No fallback: a file is never drawn as a glyph, and the shell that
             // owns the artwork always exists in the app.
@@ -69,48 +71,9 @@
             BackendScreens.shell?.paste(into: FileLocation(backend: backend.id, path: path), mode: mode, from: self)
         }
 
-        // MARK: - Decoration
-
-        /// The share, then every folder down to this one. The share wears the
-        /// picture its sidebar row has; the folders wear the folder icon.
-        public func decorationCrumbs(for _: TabContentViewController) -> [PathBarView.Crumb] {
-            let shell = BackendScreens.shell
-            var crumbs = [PathBarView.Crumb(
-                title: backend.root.displayName,
-                target: ServicePath.root.description,
-                icon: shell?.rootArtwork(for: backend.root),
-            )]
-            var prefix = ServicePath.root
-            for component in path.components {
-                guard let next = try? prefix.appending(component) else { break }
-                prefix = next
-                crumbs.append(PathBarView.Crumb(
-                    title: component,
-                    target: prefix.description,
-                    icon: shell?.fileIcon(named: component, isDirectory: true),
-                ))
-            }
-            return crumbs
-        }
-
-        /// A tapped crumb: back to that folder's screen when it is on this
-        /// stack, which it is after a descent; otherwise, after a jump into a
-        /// deep folder from the sidebar, forward into a screen for it.
-        public func tabContent(_: TabContentViewController, didSelectDecorationCrumb crumb: PathBarView.Crumb) {
-            guard let ancestor = try? ServicePath(crumb.target), let navigation = navigationController else { return }
-            let existing = navigation.viewControllers.last { controller in
-                guard let browser = controller as? FileServiceBrowserViewController else { return false }
-                return browser.backend.id == backend.id && browser.path == ancestor
-            }
-            if let existing {
-                navigation.popToViewController(existing, animated: true)
-            } else {
-                navigation.pushViewController(FileServiceBrowserViewController(backend: backend, path: ancestor), animated: true)
-            }
-        }
-
         deinit {
             snapshotTask?.cancel()
+            sidebarTask?.cancel()
         }
 
         private lazy var actionsItem = UIBarButtonItem(
@@ -147,7 +110,6 @@
             return [
                 UIMenu(options: .displayInline, children: [toggle]),
                 UIMenu(options: .displayInline, children: [refresh]),
-                settingsMenuElement,
             ]
         }
 
@@ -166,13 +128,39 @@
             collectionView.dragDelegate = self
             collectionView.dropDelegate = self
             collectionView.dragInteractionEnabled = true
-            sidebarTask = Task { [weak self] in
-                guard let self else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(folderOrderChanged), name: .filaFoldersFirstChanged, object: nil)
+            sidebarTask = Task { [weak self, backend] in
                 for await snapshot in backend.sidebarUpdates() {
-                    guard !Task.isCancelled else { return }
-                    favoritesSnapshot = Set(snapshot.favorites.compactMap(\.path))
+                    guard !Task.isCancelled, let self else { return }
+                    self.favoritesSnapshot = Set(snapshot.favorites.compactMap(\.path))
                 }
             }
+        }
+
+        override public func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            applyFolderOrder(animated: false)
+        }
+
+        @objc private func folderOrderChanged() {
+            if viewIfLoaded?.window != nil { applyFolderOrder(animated: true) }
+        }
+
+        private func applyFolderOrder(animated: Bool) {
+            guard let appliedFoldersFirst, appliedFoldersFirst != BackendScreens.shell?.foldersFirst else { return }
+            rearrange(animated: animated)
+        }
+
+        override public func search() -> Bool {
+            if navigationItem.searchController == nil {
+                let search = UISearchController(searchResultsController: nil)
+                search.obscuresBackgroundDuringPresentation = false
+                search.searchBar.placeholder = String(localized: "Filter Folder by Name", bundle: bundle)
+                search.searchResultsUpdater = self
+                definesPresentationContext = true
+                installSearch(search)
+            }
+            return super.search()
         }
 
         // MARK: - List hooks
@@ -213,9 +201,13 @@
             // directory that is live — or answers however it likes — and one
             // entry arriving twice would put two rows with the same identity
             // into the snapshot, which is a crash rather than a glitch.
+            let foldersFirst = BackendScreens.shell?.foldersFirst ?? true
+            appliedFoldersFirst = foldersFirst
             var seen = Set<String>()
-            return items.filter { seen.insert($0.name).inserted }.sorted { a, b in
-                if a.entersDirectory != b.entersDirectory {
+            return items.filter {
+                (query.isEmpty || $0.name.localizedStandardContains(query)) && seen.insert($0.name).inserted
+            }.sorted { a, b in
+                if foldersFirst, a.entersDirectory != b.entersDirectory {
                     return a.entersDirectory
                 }
                 return a.name.localizedStandardCompare(b.name) == .orderedAscending
@@ -224,7 +216,7 @@
 
         override public var statusContent: StatusView.Content? {
             guard visible.isEmpty else { return nil }
-            if isLoading, items.isEmpty {
+            if isLoading {
                 return .loading(String(localized: "Connecting…", bundle: bundle))
             }
             if let loadFailure {
@@ -233,6 +225,13 @@
                     title: String(localized: "Unable to List Folder", bundle: bundle),
                     detail: BackendScreens.shell?.failureText(for: loadFailure) ?? loadFailure.localizedDescription,
                     button: String(localized: "Try Again", bundle: bundle),
+                )
+            }
+            if !query.isEmpty, !items.isEmpty {
+                return .message(
+                    symbol: "magnifyingglass",
+                    title: String(localized: "No Matching Files", bundle: bundle),
+                    detail: nil,
                 )
             }
             return .message(
@@ -275,28 +274,20 @@
                     FileServiceBrowserViewController(backend: backend, path: child), animated: true,
                 )
             } else {
-                snapshot(entry, at: child, forPreview: true) { [weak self] file, release in
-                    guard let self else { release(); return }
-                    BackendScreens.shell?.preview(file, title: entry.name, from: self, released: release)
+                snapshot(entry, at: child, forPreview: true) { [weak self] snapshot in
+                    guard let self, navigationController?.topViewController === self else { return }
+                    BackendScreens.shell?.preview(snapshot, from: self)
                 }
             }
         }
 
-        /// Downloads `entry` into a fresh workspace, behind the delayed progress
-        /// card, and hands the file over with the closure that removes the
-        /// workspace. A failed or cancelled download removes it itself and
-        /// says why, except a cancellation, which is silent.
-        ///
-        /// The file is written as `name`, the entry's own unless a save chose
-        /// another. Only a preview is held to `previewSizeLimit`: a save is a
-        /// transfer the user asked to keep, and the limit's card sends them to
-        /// it.
+        /// 下载到独立工作目录，交给预览或保存任务持有。
         private func snapshot(
             _ entry: FileEntry,
             at child: ServicePath,
             named name: String? = nil,
             forPreview: Bool,
-            then use: @escaping @MainActor (URL, @escaping () -> Void) -> Void,
+            then use: @escaping @MainActor (StagedViewerFile) -> Void,
         ) {
             guard let shell = BackendScreens.shell else { return }
             if forPreview, let size = entry.size, size > Self.previewSizeLimit {
@@ -337,7 +328,7 @@
                         }
                     }
                     try Task.checkCancellation()
-                    use(target) { try? FileManager.default.removeItem(at: directory) }
+                    use(StagedViewerFile(file: target))
                 } catch {
                     if let workspace {
                         try? FileManager.default.removeItem(at: workspace)
@@ -363,11 +354,11 @@
                 // target; the copy job keeps the name the snapshot has.
                 let chosen = destination.lastPathComponent
                 let name = chosen.isEmpty || chosen == "." || chosen == ".." ? entry.name : chosen
-                snapshot(entry, at: child, named: name, forPreview: false) { file, release in
+                snapshot(entry, at: child, named: name, forPreview: false) { snapshot in
                     Task { @MainActor in
-                        defer { release() }
+                        defer { withExtendedLifetime(snapshot) {} }
                         do {
-                            try await shell.copy(file, into: destination.deletingLastPathComponent().path, subtitle: name)
+                            try await shell.copy(snapshot.file, into: destination.deletingLastPathComponent().path, subtitle: name)
                             shell.toast(String(localized: "Saved “\(name)”", bundle: self.bundle))
                         } catch {
                             shell.alert(
@@ -464,7 +455,7 @@
                     ) { _ in BackendScreens.shell?.takeToClipboard([location], cut: false) })
                     transfer.append(UIAction(
                         title: String(localized: "Move", bundle: bundle),
-                        image: UIImage(systemName: "scissors"),
+                        image: UIImage(systemName: "arrow.right.doc.on.clipboard"),
                     ) { _ in BackendScreens.shell?.takeToClipboard([location], cut: true) })
                 }
                 return UIMenu(title: entry.name, children: [
@@ -513,6 +504,15 @@
                 return FileLocation(backend: backend.id, path: child)
             }
             return FileLocation(backend: backend.id, path: path)
+        }
+    }
+    extension FileServiceBrowserViewController: UISearchResultsUpdating {
+        public func updateSearchResults(for searchController: UISearchController) {
+            let text = searchController.isActive ? searchController.searchBar.text ?? "" : ""
+            let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard query != self.query else { return }
+            self.query = query
+            rearrange(animated: false)
         }
     }
 #endif

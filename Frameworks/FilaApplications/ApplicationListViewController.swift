@@ -9,7 +9,7 @@ import UIKit
 /// container is a UUID under `/var/mobile/Containers/Data/Application` and
 /// nothing on the filesystem says which one. See `ApplicationCatalog` for
 /// where the answer comes from, and what is missing when it cannot.
-final class ApplicationListViewController: BackendListViewController<InstalledApp>, TabContentDecorationSource {
+final class ApplicationListViewController: BackendListViewController<InstalledApp> {
     private let backend: ApplicationBackend
     private var filter = ""
     private let cell = UICollectionView.CellRegistration<BackendRowCell, InstalledApp> { cell, _, app in
@@ -29,33 +29,12 @@ final class ApplicationListViewController: BackendListViewController<InstalledAp
         trailingNavigationItems = [arrangementItem]
     }
 
-    // MARK: - Decoration
-
-    /// The catalogue as a crumb: its sidebar picture and its name. Its
-    /// detail screens draw it first and pop back here from it.
-    var rootCrumb: PathBarView.Crumb {
-        PathBarView.Crumb(
-            title: title ?? String(localized: "Applications", bundle: bundle),
-            target: backend.id.rawValue,
-            icon: BackendScreens.shell?.rootArtwork(for: backend.root),
-        )
-    }
-
-    func decorationCrumbs(for _: TabContentViewController) -> [PathBarView.Crumb] {
-        [rootCrumb]
-    }
-
-    /// One crumb, the screen itself: nothing before it to select.
-    func tabContent(_: TabContentViewController, didSelectDecorationCrumb _: PathBarView.Crumb) {}
-
     /// The menu that orders and narrows the list: by name or identifier, all
-    /// apps or only the user's or the system's. The page's only menu, so it
-    /// also ends with Settings.
+    /// apps or only the user's or the system's.
     private lazy var arrangementItem = UIBarButtonItem(
         image: UIImage(systemName: "line.3.horizontal.decrease.circle"),
         menu: UIMenu(children: [
             UIDeferredMenuElement.uncached { [weak self] done in done(self?.arrangementElements() ?? []) },
-            settingsMenuElement,
         ]),
     ).then {
         $0.accessibilityLabel = String(localized: "Sort and Filter", bundle: bundle)
@@ -269,7 +248,7 @@ extension ApplicationListViewController: UICollectionViewDelegate {
                     // where a tap would have: detail, then this list. The
                     // browser is given its wait before either goes up, so the
                     // detail page is never drawn on its own in between.
-                    let detail = ApplicationDetailViewController(app: app, backend: backend, root: rootCrumb)
+                    let detail = ApplicationDetailViewController(app: app, backend: backend)
                     Task { [weak self] in
                         if let content = browser as? PreparableContent {
                             await content.prepare(within: FilaUI.preparationBudget)
@@ -297,7 +276,7 @@ extension ApplicationListViewController: UICollectionViewDelegate {
         collectionView.deselectItem(at: indexPath, animated: true)
         guard let app = dataSource.itemIdentifier(for: indexPath) else { return }
         navigationController?.pushViewController(
-            ApplicationDetailViewController(app: app, backend: backend, root: rootCrumb), animated: true,
+            ApplicationDetailViewController(app: app, backend: backend), animated: true,
         )
     }
 

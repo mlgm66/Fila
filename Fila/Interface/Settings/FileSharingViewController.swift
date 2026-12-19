@@ -42,20 +42,7 @@ final class FileSharingViewController: UIViewController {
         title = String(localized: "File Sharing")
         view.backgroundColor = .systemGroupedBackground
 
-        let configuration = UICollectionLayoutListConfiguration(appearance: .insetGrouped).with {
-            $0.headerMode = .supplementary
-            $0.footerMode = .supplementary
-        }
-        collectionView = UICollectionView(
-            frame: .zero,
-            collectionViewLayout: UICollectionViewCompositionalLayout.list(using: configuration),
-        )
-        collectionView.delegate = self
-        collectionView.contentInset.bottom = FilaUI.Spacing.settingsTail
-        view.addSubview(collectionView)
-        collectionView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
+        collectionView = makeInsetGroupedList(bottomInset: FilaUI.Spacing.settingsTail)
         buildDataSource()
         apply()
         NotificationCenter.default.addObserver(
@@ -78,32 +65,16 @@ final class FileSharingViewController: UIViewController {
             guard case let .qrCode(address) = row else { return }
             cell.show(address)
         }
-        let header = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
-            elementKind: UICollectionView.elementKindSectionHeader,
-        ) { [weak self] view, _, indexPath in
-            var content = UIListContentConfiguration.groupedHeader()
-            content.text = self?.dataSource.sectionIdentifier(for: indexPath.section).flatMap(Self.header)
-            view.contentConfiguration = content
-        }
-        let footer = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
-            elementKind: UICollectionView.elementKindSectionFooter,
-        ) { [weak self] view, _, indexPath in
-            var content = UIListContentConfiguration.groupedFooter()
-            content.text = self?.dataSource.sectionIdentifier(for: indexPath.section).flatMap(Self.footer)
-            view.contentConfiguration = content
-        }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collection, indexPath, row in
             if case .qrCode = row {
                 return collection.dequeueConfiguredReusableCell(using: qrCell, for: indexPath, item: row)
             }
             return collection.dequeueConfiguredReusableCell(using: cell, for: indexPath, item: row)
         }
-        dataSource.supplementaryViewProvider = { collection, kind, indexPath in
-            if kind == UICollectionView.elementKindSectionHeader {
-                return collection.dequeueConfiguredReusableSupplementary(using: header, for: indexPath)
-            }
-            return collection.dequeueConfiguredReusableSupplementary(using: footer, for: indexPath)
-        }
+        dataSource.installGroupedHeadersAndFooters(
+            header: Self.header,
+            footer: { section, content in content.text = Self.footer(for: section) },
+        )
     }
 
     private func apply() {
@@ -175,19 +146,14 @@ final class FileSharingViewController: UIViewController {
             content.imageToTextPadding = FilaUI.Spacing.large
             content.directionalLayoutMargins.top = FilaUI.Spacing.large
             content.directionalLayoutMargins.bottom = FilaUI.Spacing.large
-            let toggle = UISwitch()
-            // On while starting too, or the switch flicks off and on again
-            // between the tap and the listener coming up.
-            toggle.isOn = center.isRunning || center.isStarting
-            toggle.accessibilityLabel = String(localized: "File Sharing")
-            toggle.addAction(UIAction { [weak self, weak toggle] _ in
-                guard let self, let toggle else { return }
-                if toggle.isOn {
+            let toggle = UISwitch.filaToggle(isOn: credentialsLocked, label: String(localized: "File Sharing")) { [weak self] isOn in
+                guard let self else { return }
+                if isOn {
                     center.start()
                 } else {
                     center.stop()
                 }
-            }, for: .valueChanged)
+            }
             cell.accessories = [.customView(configuration: .init(customView: toggle, placement: .trailing()))]
         case let .failure(text):
             content.text = text
@@ -212,13 +178,9 @@ final class FileSharingViewController: UIViewController {
             cell.accessories = [credentialAccessory]
         case .keepsRunning:
             content.text = String(localized: "Keep Sharing in Background")
-            let toggle = UISwitch()
-            toggle.isOn = AppPreferences.shared.keepsServerRunningInBackground
-            toggle.accessibilityLabel = content.text
-            toggle.addAction(UIAction { [weak toggle] _ in
-                guard let toggle else { return }
-                AppPreferences.shared.keepsServerRunningInBackground = toggle.isOn
-            }, for: .valueChanged)
+            let toggle = UISwitch.filaToggle(isOn: AppPreferences.shared.keepsServerRunningInBackground, label: content.text) {
+                AppPreferences.shared.keepsServerRunningInBackground = $0
+            }
             cell.accessories = [.customView(configuration: .init(customView: toggle, placement: .trailing()))]
         case let .connection(identifier):
             content.text = center.log.first { $0.id == identifier }?.text
@@ -283,7 +245,7 @@ final class FileSharingViewController: UIViewController {
             default: return
             }
             self?.apply()
-        }
+        }.withFilledAlertButtons()
         present(alert, animated: true)
     }
 

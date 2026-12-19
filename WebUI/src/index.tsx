@@ -6,7 +6,8 @@ import markDark from './generated/mark-dark-2x.png';
 import touchIcon from './generated/mark-light-3x.png';
 import './styles.css';
 
-document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+document.documentElement.lang = lang;
+document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
 
 // The favicon is the app icon, following the tab's colour scheme.
 for (const [href, media, rel] of [

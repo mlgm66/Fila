@@ -1,0 +1,5 @@
+"menu.item_title.replace" = "استبدال";
+"undo.action_name.move_lines_down" = "نقل الأسطر لأسفل";
+"undo.action_name.move_lines_up" = "نقل الأسطر لأعلى";
+"undo.action_name.replace_all" = "استبدال الكل";
+"undo.action_name.typing" = "الكتابة";

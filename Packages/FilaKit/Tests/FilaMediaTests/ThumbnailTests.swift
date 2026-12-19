@@ -43,6 +43,40 @@ struct ThumbnailTests {
     }
 
     @Test
+    func `SVG thumbnails and properties use the same size as the image viewer`() async throws {
+        try await withScratchAsync { directory in
+            let file = directory.appendingPathComponent("vector.SVG")
+            let svg = Data("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200">
+              <rect width="320" height="200" fill="#105DAB"/>
+            </svg>
+            """.utf8)
+            try svg.write(to: file)
+            let service = ThumbnailService()
+            let thumbnail = try #require(await service.thumbnail(
+                path: file.path, modified: 1, byteCount: Int64(svg.count), maxPixelSize: 64,
+                open: { try openForReading(file) },
+            ))
+            #expect(thumbnail.width == 64)
+            #expect(thumbnail.height == 40)
+            let square = try #require(await service.thumbnail(
+                path: file.path, modified: 1, byteCount: Int64(svg.count), maxPixelSize: 64, square: true,
+                open: { try openForReading(file) },
+            ))
+            #expect(square.width == thumbnail.height)
+            #expect(square.height == thumbnail.height)
+
+            let descriptor = try openForReading(file)
+            defer { close(descriptor) }
+            let metadata = try await FileMediaInformation.read(descriptor: descriptor, name: file.lastPathComponent)
+            let preview = try #require(try SVGImageRenderer.render(svg))
+            #expect(metadata.width == Double(preview.size.width))
+            #expect(metadata.height == Double(preview.size.height))
+            #expect(preview.size == CGSize(width: 320, height: 200))
+        }
+    }
+
+    @Test
     func `Background thumbnails do not promote a named image into PDF decoding`() async throws {
         try await withScratchAsync { directory in
             let url = directory.appendingPathComponent("wallpaper.png")

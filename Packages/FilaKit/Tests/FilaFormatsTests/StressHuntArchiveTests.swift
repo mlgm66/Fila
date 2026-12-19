@@ -154,16 +154,14 @@ struct StressHuntArchiveTests {
                 let deep = scratch.appendingPathComponent("deep")
                 try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
                 let archive = scratch.appendingPathComponent("names.zip")
-                try withDescriptor(writing: archive) { descriptor in
-                    let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+                try writeArchive(archive) { writer in
                     try writer.addData(placeholder, Data("owned".utf8))
                     try writer.addData("safe.txt", Data("fine".utf8))
-                    try writer.finish()
                 }
                 var bytes = try Data(contentsOf: archive)
                 bytes.replaceEvery(placeholder, with: hostile)
                 try bytes.write(to: archive)
-                let listed = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+                let listed = try listArchive(archive)
                 try #require(listed.map(\.declaredPath) == [hostile, "safe.txt"])
 
                 let before = huntTree(scratch)
@@ -190,10 +188,8 @@ struct StressHuntArchiveTests {
     func `A backslash name stays inside the destination or is refused`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("backslash.zip")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addData("xx_xx_escape.txt", Data("odd".utf8))
-                try writer.finish()
             }
             var bytes = try Data(contentsOf: archive)
             bytes.replaceEvery("xx_xx_escape.txt", with: "..\\..\\escape.txt")
@@ -223,8 +219,7 @@ struct StressHuntArchiveTests {
                 try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
                 let outsidePath = try FilaPath.resolve(outside.path)
                 let archive = scratch.appendingPathComponent("links.zip")
-                try withDescriptor(writing: archive) { descriptor in
-                    let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+                try writeArchive(archive) { writer in
                     try writer.addSymbolicLink("pwn", target: outsidePath)
                     try writer.addSymbolicLink("pwn/inner", target: "x")
                     try writer.addSymbolicLink("pwn/deeper/inner", target: "x")
@@ -240,7 +235,6 @@ struct StressHuntArchiveTests {
                     try writer.addSymbolicLink("UP/inner", target: "x")
                     try writer.addData("safe.txt", Data("fine".utf8))
                     try writer.addData("second.txt", Data("fine".utf8))
-                    try writer.finish()
                 }
                 let destination = organize ? scratch : scratch.appendingPathComponent("out")
                 let result = extract(archive, into: destination, organize: organize)
@@ -261,13 +255,11 @@ struct StressHuntArchiveTests {
             try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
             try FileManager.default.createSymbolicLink(atPath: out.appendingPathComponent("docs").path, withDestinationPath: outside.path)
             let archive = scratch.appendingPathComponent("into-link.tar")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tar)
+            try writeArchive(archive, format: .tar) { writer in
                 try writer.addDirectory("docs")
                 try writer.addData("docs/readme.txt", Data("hello".utf8))
                 try writer.addDirectory("DOCS/sub")
                 try writer.addSymbolicLink("docs/link", target: "x")
-                try writer.finish()
             }
             let result = extract(archive, into: out)
             #expect(result.outcome.code == .success, "\(result.outcome)")
@@ -281,15 +273,13 @@ struct StressHuntArchiveTests {
     func `Setuid, setgid and sticky bits are dropped on the way out`(format: ArchiveFormat) throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("modes." + format.filenameExtension)
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: format)
+            try writeArchive(archive, format: format) { writer in
                 try writer.addDirectory("sticky", mode: 0o1777)
                 try writer.addData("sticky/setuid", Data("x".utf8), mode: 0o4755)
                 try writer.addData("setgid", Data("x".utf8), mode: 0o2755)
                 try writer.addData("all", Data("x".utf8), mode: 0o7777)
-                try writer.finish()
             }
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             // The fixture really carries the bits, or this test proves nothing.
             #expect(entries.first { $0.relativePath == "sticky/setuid" }.map { $0.mode & 0o7000 } == 0o4000)
 
@@ -323,7 +313,7 @@ struct StressHuntArchiveTests {
             let archive = scratch.appendingPathComponent("types.tar")
             try tar.write(to: archive)
 
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             try #require(entries.count == 7, "\(entries)")
 
             let out = scratch.appendingPathComponent("out")
@@ -346,12 +336,10 @@ struct StressHuntArchiveTests {
     func `A duplicated member keeps the first copy unless replacing was asked for`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("dup.zip")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addData("dup.txt", Data("first".utf8))
                 try writer.addData("dup.txt", Data("second".utf8))
                 try writer.addData("DUP.TXT", Data("third".utf8))
-                try writer.finish()
             }
             // `DUP.TXT` collides with `dup.txt` only where the volume folds
             // case, as APFS does by default. A scratch directory on a
@@ -382,11 +370,9 @@ struct StressHuntArchiveTests {
     func `Extracting an archive with a link twice, replacing, succeeds`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("link.zip")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addData("file.txt", Data("one".utf8))
                 try writer.addSymbolicLink("link", target: "file.txt")
-                try writer.finish()
             }
             let out = scratch.appendingPathComponent("out")
             let first = extract(archive, into: out, overwrite: true)
@@ -401,14 +387,12 @@ struct StressHuntArchiveTests {
     func `A file entry whose name an earlier entry made a folder is skipped, not a failed job`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("shape.tar")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tar)
+            try writeArchive(archive, format: .tar) { writer in
                 try writer.addData("name/child.txt", Data("child".utf8))
                 try writer.addData("name", Data("file".utf8))
                 try writer.addData("plain", Data("file".utf8))
                 try writer.addData("plain/child.txt", Data("child".utf8))
                 try writer.addData("after.txt", Data("after".utf8))
-                try writer.finish()
             }
             for overwrite in [false, true] {
                 let out = scratch.appendingPathComponent("out-\(overwrite)")
@@ -436,11 +420,9 @@ struct StressHuntArchiveTests {
     func `A single read-only top-level folder is published beside the archive`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("readonly.zip")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addDirectory("folder", mode: 0o555)
                 try writer.addData("folder/inside.txt", Data("inside".utf8), mode: 0o444)
-                try writer.finish()
             }
             defer { huntMakeRemovable(scratch) }
             let result = extract(archive, into: scratch, organize: true)
@@ -464,11 +446,9 @@ struct StressHuntArchiveTests {
     func `Repeated organised extraction numbers its results and leaves no workspace`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("pack.tar.gz")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tarGzip)
+            try writeArchive(archive, format: .tarGzip) { writer in
                 try writer.addData("a.txt", Data("a".utf8))
                 try writer.addData("b.txt", Data("b".utf8))
-                try writer.finish()
             }
             for _ in 0 ..< 3 {
                 #expect(extract(archive, into: scratch, organize: true).outcome.code == .success)
@@ -484,12 +464,10 @@ struct StressHuntArchiveTests {
     func `Twenty thousand members extract in bounded time`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("many.tar")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tar)
+            try writeArchive(archive, format: .tar) { writer in
                 for index in 0 ..< 20000 {
                     try writer.addData("d\(index % 50)/f\(index)", Data("\(index)".utf8))
                 }
-                try writer.finish()
             }
             let out = scratch.appendingPathComponent("out")
             let clock = ContinuousClock()
@@ -506,12 +484,10 @@ struct StressHuntArchiveTests {
     func `More members than the entry limit stops the job rather than running on`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("limit.tar")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tar)
+            try writeArchive(archive, format: .tar) { writer in
                 for index in 0 ... ArchiveReader.maximumEntryCount {
                     try writer.addDirectory("d\(index)")
                 }
-                try writer.finish()
             }
             let result = extract(archive, into: scratch, organize: true)
             #expect(result.outcome.code != .success)
@@ -528,13 +504,11 @@ struct StressHuntArchiveTests {
     func `Cancelling at the first report leaves no temporary and, organised, nothing at all`(organize: Bool) throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("cancel.zip")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addData("big.bin", samplePayload(byteCount: 3_000_000))
                 for index in 0 ..< 20 {
                     try writer.addData("small-\(index).txt", Data("\(index)".utf8))
                 }
-                try writer.finish()
             }
             let destination = organize ? scratch : scratch.appendingPathComponent("out")
             let result = run(
@@ -559,11 +533,9 @@ struct StressHuntArchiveTests {
     func `Cancelling from another thread mid-member stops and cleans up`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("slow.tar.xz")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tarXz)
+            try writeArchive(archive, format: .tarXz) { writer in
                 try writer.addData("one.bin", samplePayload(byteCount: 6_000_000))
                 try writer.addData("two.bin", samplePayload(byteCount: 6_000_000))
-                try writer.finish()
             }
             let job = ArchiveJob(
                 request: JobRequest(
@@ -738,14 +710,12 @@ struct StressHuntArchiveTests {
 
     private func fuzzSeed(format: ArchiveFormat, in scratch: URL) throws -> Data {
         let archive = scratch.appendingPathComponent("seed." + format.filenameExtension)
-        try withDescriptor(writing: archive) { descriptor in
-            let writer = try ArchiveWriter(descriptor: descriptor, format: format)
+        try writeArchive(archive, format: format) { writer in
             try writer.addDirectory("dir")
             try writer.addData("dir/a.txt", Data("alpha".utf8))
             try writer.addData("dir/b.bin", samplePayload(byteCount: 9000))
             try writer.addSymbolicLink("dir/link", target: "a.txt")
             try writer.addData("top.txt", Data("top".utf8))
-            try writer.finish()
         }
         defer { try? FileManager.default.removeItem(at: archive) }
         return try Data(contentsOf: archive)

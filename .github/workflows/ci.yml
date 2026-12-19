@@ -32,14 +32,8 @@ concurrency:
 # audit's runtime comparison runs on `macos-26`, which has the runtimes it needs;
 # see the `floor-audit` job.
 env:
-  # `CURRENT_PROJECT_VERSION` has always been the publishing workflow's run
-  # number, and 0.5.12 shipped build 48 from `release.yml`'s 48th run. This
-  # file is new, so `github.run_number` starts again at 1 and the shipped
-  # build number would go backwards — LaunchServices keeps the record of the
-  # higher one, which is the failure the packaging notes describe as "a plist
-  # change that does not take". The floor carries the counter past the old
-  # workflow's last run. Raise it, never lower it.
-  BUILD_NUMBER_FLOOR: "100"
+  # CI 的构建号从本地 1.0.0 验收包之后递增，避免升级时版本倒退。
+  BUILD_NUMBER_FLOOR: "308"
 
 jobs:
   test:
@@ -116,8 +110,8 @@ jobs:
           version="$(make --no-print-directory print-version)"
           cd build/Packages
           shasum -a 256 \
-            "wiki.qaq.fila_${version}_iphoneos-arm64.deb" \
-            "wiki.qaq.fila_${version}_iphoneos-arm64e.deb" \
+            "com.mlgm.fila_${version}_iphoneos-arm64.deb" \
+            "com.mlgm.fila_${version}_iphoneos-arm64e.deb" \
             "Fila_${version}.tipa" \
             "Fila_${version}_dSYMs.zip" > SHA256SUMS.full
           cat SHA256SUMS.full

@@ -26,6 +26,7 @@ let package = Package(
         .library(name: "FilaRemote", targets: ["FilaRemote"]),
         .library(name: "FilaBackendKit", targets: ["FilaBackendKit"]),
         .library(name: "FilaBackendUI", targets: ["FilaBackendUI"]),
+        .library(name: "CFilaAssetCatalog", type: .static, targets: ["CFilaAssetCatalog"]),
         .library(name: "CFilaMusicLibrary", type: .static, targets: ["CFilaMusicLibrary"]),
     ],
     // Dependencies are app-side only. None may reach FilaFileOps or
@@ -50,10 +51,8 @@ let package = Package(
         // must never take either: SnapKit and Then are layout and view setup.
         .package(url: "https://github.com/SnapKit/SnapKit.git", from: "6.0.0"),
         .package(url: "https://github.com/devxoul/Then.git", from: "3.0.0"),
-        // The SMB2 client, vendored at a pinned revision with the additions
-        // and hardening Packages/SMBClient/FILA-VENDOR.md lists. Linked by
-        // FilaSMB alone, which is app-side in both compositions.
         .package(path: "../SMBClient"),
+        .package(url: "https://github.com/swhitty/SwiftDraw.git", from: "0.30.0"),
     ],
     targets: [
         // The wire vocabulary and the destruction guard. Compiled into both
@@ -230,9 +229,11 @@ let package = Package(
                 .product(name: "ArchiveKit", package: "libarchive.xcframework"),
                 .product(name: "MachOKit", package: "MachOKit"),
             ],
-            resources: [.process("Resources")],
+            resources: [.process("Resources"), .copy("ArchiveLocales")],
             swiftSettings: [.swiftLanguageMode(.v5)],
         ),
+
+        .target(name: "CFilaAssetCatalog", cSettings: [.unsafeFlags(["-fobjc-arc"])]),
 
         // AVFoundation and ImageIO over the same descriptor, for the app only —
         // the daemon must never link this. Both frameworks are told to read
@@ -240,7 +241,7 @@ let package = Package(
         // `mobile` cannot open ever reaches a player or a thumbnail.
         .target(
             name: "FilaMedia",
-            dependencies: ["FilaFormats"],
+            dependencies: ["FilaFormats", .product(name: "SwiftDraw", package: "SwiftDraw")],
             resources: [.process("Resources")],
             swiftSettings: [.swiftLanguageMode(.v5)],
         ),

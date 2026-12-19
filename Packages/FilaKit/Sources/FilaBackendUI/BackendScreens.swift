@@ -17,11 +17,16 @@
         func icon(for identifier: String?) async -> UIImage?
     }
 
+    public extension Notification.Name {
+        static let filaFoldersFirstChanged = Notification.Name("wiki.qaq.fila.foldersFirst")
+    }
+
     /// What the shell lends to module screens: a browser for a file location,
     /// a picker for a file, and the app's feedback chrome. Set once by the app
     /// before any screen exists; a module screen never builds these itself.
     @MainActor
     public protocol BackendShell: AnyObject {
+        var foldersFirst: Bool { get }
         /// A file browser at `location`, to push into the caller's stack.
         func browser(for location: BackendLocation) -> UIViewController?
         /// A file picker over the local filesystem, limited to `fileTypes`
@@ -61,9 +66,6 @@
         func makeWorkspace() async throws -> URL
         /// The app's icon for a file of that name, or a folder.
         func fileIcon(named name: String, isDirectory: Bool) -> UIImage?
-        /// The app's artwork for a backend's root — the same picture its
-        /// sidebar row shows — for the first crumb of the root's screens.
-        func rootArtwork(for root: BackendRoot) -> UIImage?
         /// Runs `operation` under the app's progress card: shown only once the
         /// work has taken a moment, its message changed through `update`, and
         /// gone before this returns. The card stays until the work ends; its one
@@ -80,20 +82,10 @@
         /// The app's viewer for a local file, pushed into `presenter`'s stack:
         /// a snapshot of a remote file gets the same reader a local one does.
         /// `released` runs once the viewer is gone, so its workspace can go.
-        func preview(_ file: URL, title: String, from presenter: UIViewController, released: @escaping () -> Void)
+        func preview(_ snapshot: StagedViewerFile, from presenter: UIViewController)
         /// Shows the screen a module routes for `location` in the current
         /// tab, the way the sidebar's rows do.
         func open(_ location: BackendLocation)
-        /// The favourites, as the menu a crumb offers on a tap: the folders
-        /// saved for one. Built when it is opened, so what it holds is current
-        /// then.
-        var favoritesMenu: UIMenu { get }
-        /// Every destination the sidebar holds, for a crumb's long press.
-        var placesMenu: UIMenu { get }
-        /// The app's Settings, over whatever is on top of `presenter`'s window;
-        /// nothing when they are already open there.
-        func presentSettings(from presenter: UIViewController)
-
         /// The app's clipboard as a module screen sees it: nil while empty.
         /// `Notification.Name.filaClipboardChanged` says when to ask again.
         var clipboard: BackendClipboardSummary? { get }

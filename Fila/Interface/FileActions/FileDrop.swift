@@ -102,15 +102,15 @@ enum FileDrop {
     /// Nil when the card is cancelled or tapped away.
     private static func askCopyOrMove(into folder: FileReference, from presenter: UIViewController) async -> TransferMode? {
         await CardQuestion.ask(whenGone: nil, from: presenter) { reply in
-            let alert = AlertViewController(
+            let alert = FilaAlertViewController(
                 title: .init(folder.name),
                 message: String.LocalizationValue("Copy keeps the originals. Move takes them out of their current folder."),
             ) { context in
                 context.allowSimpleDispose()
                 // Three actions stack: the choices first, Cancel last and plain.
-                context.addAction(title: String.LocalizationValue("Move Here"), attribute: .accent) { reply(context, TransferMode.move) }
-                context.addAction(title: String.LocalizationValue("Copy Here"), attribute: .accent) { reply(context, TransferMode.copy) }
-                context.addAction(title: String.LocalizationValue("Cancel")) { reply(context, nil) }
+                context.addAction(title: String.LocalizationValue("Move Here"), role: .normal) { reply(context, TransferMode.move) }
+                context.addAction(title: String.LocalizationValue("Copy Here"), role: .normal) { reply(context, TransferMode.copy) }
+                context.addAction(title: String.LocalizationValue("Cancel"), role: .cancel) { reply(context, nil) }
             }
             alert.shouldDismissWhenTappedAround = true
             return alert

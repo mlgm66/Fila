@@ -76,6 +76,28 @@ final class Reports: @unchecked Sendable {
     }
 }
 
+private final class UploadCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Error>?
+
+    func start(_ operation: @escaping @Sendable () async throws -> Void) -> Task<Void, Error> {
+        lock.withLock {
+            let task = Task(operation: operation)
+            self.task = task
+            return task
+        }
+    }
+
+    func cancel() {
+        let upload = lock.withLock {
+            let upload = task
+            task = nil
+            return upload
+        }
+        upload?.cancel()
+    }
+}
+
 @Suite("WebDAV loopback", .serialized)
 struct WebDAVLoopbackTests {
     @Test
@@ -218,19 +240,13 @@ struct WebDAVLoopbackTests {
         let size = 48 * 1024 * 1024
         let (descriptor, local) = try localFile(Data(count: size))
         defer { close(descriptor); try? FileManager.default.removeItem(at: local) }
-        let reports = Reports()
-        let upload = Task {
+        let cancellation = UploadCancellation()
+        let upload = cancellation.start {
             try await service.writeFile(from: descriptor, size: Int64(size), to: ServicePath("big"), policy: .failIfExists) {
-                reports.append($0)
+                if $0.completed >= 1024 * 1024 { cancellation.cancel() }
             }
         }
-        while (reports.all.last?.completed ?? 0) < 1024 * 1024 {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        upload.cancel()
-        if case .success = await upload.result {
-            Issue.record("a cancelled upload completed")
-        }
+        await #expect(throws: CancellationError.self) { try await upload.value }
         for _ in 0 ..< 100 where !loopback.names().isEmpty {
             try await Task.sleep(nanoseconds: 50_000_000)
         }

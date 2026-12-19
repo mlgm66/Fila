@@ -64,8 +64,10 @@ public class LocalFileBackend: FileBackend {
     /// republished when it lands.
     public private(set) var hello: LocalHello?
 
+    private var bootstrapLayout = BootstrapLayout(installRoot: "")
     private let storage: any DefaultStorage<LocalFilePreferences>
-    private let defaultFavorites: [ServicePath]
+    private let usesFullRootFavorites: Bool
+    private var defaultFavorites: [ServicePath]
     private var recordsVisits = true
     private var subscribers: [UUID: AsyncStream<BackendSidebar>.Continuation] = [:]
     private let observation = DirectoryObservation()
@@ -81,7 +83,7 @@ public class LocalFileBackend: FileBackend {
         artworkName: String,
         storage: any DefaultStorage<LocalFilePreferences>,
         environment: Environment,
-        defaultFavorites: [ServicePath],
+        defaultFavorites: [ServicePath]?,
     ) {
         precondition(rootPath.hasPrefix("/"), "a local root is an absolute path")
         id = LocalFileBackend.identifier
@@ -93,7 +95,8 @@ public class LocalFileBackend: FileBackend {
         self.rootPath = normalized
         self.storage = storage
         self.environment = environment
-        self.defaultFavorites = defaultFavorites
+        usesFullRootFavorites = defaultFavorites == nil
+        self.defaultFavorites = defaultFavorites ?? Self.fullRootFavorites()
         root = BackendRoot(
             location: .root(of: LocalFileBackend.identifier),
             kind: .filesystem,
@@ -123,13 +126,29 @@ public class LocalFileBackend: FileBackend {
             artworkName: "drive-internal",
             storage: storage,
             environment: environment,
-            defaultFavorites: LocalFileBackend.fullRootFavorites,
+            defaultFavorites: nil,
         )
     }
 
-    static let fullRootFavorites: [ServicePath] = [
-        "var/mobile/Documents", "var/mobile/Library/Preferences", "etc",
-    ].compactMap { try? ServicePath($0) }
+    static func fullRootFavorites(installRoot: String = "") -> [ServicePath] {
+        let layout = BootstrapLayout(installRoot: installRoot)
+        return [
+            Self.documentsPath(installRoot: installRoot),
+            layout.resolve("/var/mobile/Library/Preferences"),
+            layout.resolve(layout.bootstrapPath("/Library/MobileSubstrate/DynamicLibraries")),
+            layout.resolve(layout.bootstrapPath("/Applications")),
+            "/var/mobile/Library/Logs/CrashReporter",
+        ].compactMap { try? ServicePath($0) }
+    }
+
+    public var documentsPath: String {
+        if rootPath != "/" { return rootPath }
+        return Self.documentsPath(installRoot: hello?.installRoot ?? "")
+    }
+
+    private static func documentsPath(installRoot: String) -> String {
+        BootstrapLayout(installRoot: installRoot).resolve("/var/mobile/Documents")
+    }
 
     public func fileService() async throws -> any FileService {
         service
@@ -147,6 +166,14 @@ public class LocalFileBackend: FileBackend {
         service.servicePath(forAbsolute: absolute)
     }
 
+    public func storedNavigationPath(_ path: String) -> String {
+        bootstrapLayout.storedNavigationPath(path)
+    }
+
+    public func restoredNavigationPath(_ path: String) -> String? {
+        bootstrapLayout.restoredNavigationPath(path)
+    }
+
     /// The same local file layer rooted at `directory` instead: an app
     /// workspace a transfer reads from, which a sandboxed root (Documents)
     /// does not contain. Same access, same guard.
@@ -159,6 +186,10 @@ public class LocalFileBackend: FileBackend {
     public func handshakeLanded(_ hello: LocalHello) {
         guard self.hello?.backend != hello.backend else { return }
         self.hello = hello
+        bootstrapLayout = BootstrapLayout(installRoot: hello.installRoot)
+        if usesFullRootFavorites {
+            defaultFavorites = Self.fullRootFavorites(installRoot: hello.installRoot)
+        }
         if case let .daemon(installRoot) = hello.backend, !installRoot.isEmpty {
             followInstallRoot(installRoot)
         }
@@ -196,13 +227,119 @@ public class LocalFileBackend: FileBackend {
     public func setFavorite(_ path: ServicePath, included: Bool) throws {
         var list = favorites
         if included {
-            guard !list.contains(path) else { return }
+            guard personalFavoriteID(forAbsolute: absolutePath(path)) == nil else { return }
             list.append(path)
         } else {
             guard list.contains(path) else { return }
             list.removeAll { $0 == path }
         }
-        try update { $0.files.favorites = list }
+        try update {
+            $0.files.favorites = list
+            if !included {
+                $0.favoriteAliases.removeValue(forKey: path)
+                $0.filesFavorites?.order.removeAll { $0 == .local(path) }
+            }
+        }
+    }
+
+    public var personalFavorites: [PersonalFavoriteID] {
+        let local = favorites.map(PersonalFavoriteID.local)
+        guard let files = preferences.filesFavorites else { return local }
+        let available = Set(local + files.folders.keys.map(PersonalFavoriteID.files))
+        var seen = Set<PersonalFavoriteID>()
+        return (files.order + local).filter { available.contains($0) && seen.insert($0).inserted }
+    }
+
+    public func personalFavoriteID(forAbsolute path: String) -> PersonalFavoriteID? {
+        guard path.hasPrefix("/") else { return nil }
+        let requested = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        let resolved = requested.resolvingSymlinksInPath().path
+        return personalFavorites.first { id in
+            let favoritePath: String
+            switch id {
+            case let .local(local): favoritePath = absolutePath(local)
+            case let .files(bookmark):
+                guard let folder = filesFavorite(bookmark) else { return false }
+                favoritePath = folder.path
+            }
+            let favorite = URL(fileURLWithPath: favoritePath, isDirectory: true).standardizedFileURL
+            return requested.path == favorite.path || resolved == favorite.resolvingSymlinksInPath().path
+        }
+    }
+
+    public func filesFavorite(_ id: UUID) -> FilesFolderFavorite? {
+        preferences.filesFavorites?.folders[id]
+    }
+
+    public func addFavorite(_ path: ServicePath, alias: String) throws {
+        guard personalFavoriteID(forAbsolute: absolutePath(path)) == nil else { throw CocoaError(.fileWriteFileExists) }
+        let list = favorites + [path]
+        try update {
+            $0.files.favorites = list
+            $0.favoriteAliases[path] = Self.cleanedAlias(alias)
+        }
+    }
+
+    public func addFilesFavorite(_ folder: FilesFolderFavorite) throws {
+        guard !preferences.hasUnreadableFilesFavorites else { throw CocoaError(.fileReadCorruptFile) }
+        guard personalFavoriteID(forAbsolute: folder.path) == nil else { throw CocoaError(.fileWriteFileExists) }
+        let id = UUID()
+        let order = personalFavorites + [.files(id)]
+        try update {
+            var stored = $0.filesFavorites ?? FilesFavorites()
+            stored.folders[id] = folder
+            stored.order = order
+            $0.filesFavorites = stored
+        }
+    }
+
+    public func refreshFilesFavorite(_ id: UUID, folder: FilesFolderFavorite) throws {
+        guard let current = filesFavorite(id) else { return }
+        var folder = folder
+        folder.alias = current.alias
+        try update { $0.filesFavorites?.folders[id] = folder }
+    }
+
+    public func setFilesFavoriteAlias(_ name: String, for id: UUID) throws {
+        try update { $0.filesFavorites?.folders[id]?.alias = Self.cleanedAlias(name) }
+    }
+
+    public func removeFilesFavorite(_ id: UUID) throws {
+        try update {
+            $0.filesFavorites?.folders.removeValue(forKey: id)
+            $0.filesFavorites?.order.removeAll { $0 == .files(id) }
+            if $0.filesFavorites?.folders.isEmpty == true { $0.filesFavorites = nil }
+        }
+    }
+
+    public func resetUnreadableFilesFavorites() throws {
+        guard preferences.hasUnreadableFilesFavorites else { return }
+        try update { $0.hasUnreadableFilesFavorites = false }
+    }
+
+    public func setPersonalFavoriteOrder(_ order: [PersonalFavoriteID], replacing expected: [PersonalFavoriteID]) throws -> Bool {
+        let current = personalFavorites
+        guard current == expected, order.count == current.count, Set(order) == Set(current) else { return false }
+        try update {
+            $0.files.favorites = order.compactMap { if case let .local(path) = $0 { path } else { nil } }
+            $0.filesFavorites?.order = order
+        }
+        return true
+    }
+
+    private static func cleanedAlias(_ name: String) -> String? {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    public func favoriteAlias(_ path: ServicePath) -> String? {
+        guard isFavorite(path) else { return nil }
+        return preferences.favoriteAliases[path]
+    }
+
+    public func setFavoriteAlias(_ name: String, for path: ServicePath) throws {
+        guard isFavorite(path) else { return }
+        try update { $0.favoriteAliases[path] = Self.cleanedAlias(name) }
     }
 
     /// roothide and rootless both put the bootstrap in a new random directory
@@ -220,23 +357,74 @@ public class LocalFileBackend: FileBackend {
     /// favourite in each is not a duplicate.
     private func followInstallRoot(_ installRoot: String) {
         guard rootPath == "/", loadFailure == nil,
-              preferences.favoritesInstallRoot != installRoot,
               let newRoot = try? ServicePath(installRoot), !newRoot.isRoot
         else { return }
         let oldRoot = preferences.favoritesInstallRoot
             .flatMap { Self.isGone($0) ? try? ServicePath($0) : nil }
         do {
             try update(publishes: false) { next in
+                if storedNavigationPath(installRoot) != installRoot {
+                    restoreNavigationPreferences(&next.files)
+                }
+                guard next.favoritesInstallRoot != installRoot else { return }
                 next.favoritesInstallRoot = installRoot
-                guard let saved = next.files.favorites else { return }
+                if let order = next.filesFavorites?.order {
+                    next.filesFavorites?.order = order.map { id in
+                        if case let .local(path) = id { return .local(Self.favorite(path, movedFrom: oldRoot, to: newRoot)) }
+                        return id
+                    }
+                }
+                guard let saved = next.files.favorites else {
+                    let renamed = next.favoriteAliases.sorted { $0.key.description < $1.key.description }.compactMap { path, alias in
+                        let target = Self.favorite(path, movedFrom: oldRoot, to: newRoot)
+                        return defaultFavorites.contains(target) ? (target, alias) : nil
+                    }
+                    next.favoriteAliases = Dictionary(renamed, uniquingKeysWith: { first, _ in first })
+                    return
+                }
+                var aliases: [ServicePath: String] = [:]
+                var paths: [ServicePath] = []
                 var seen = Set<ServicePath>()
-                next.files.favorites = saved
-                    .map { Self.favorite($0, movedFrom: oldRoot, to: newRoot) }
-                    .filter { seen.insert($0).inserted }
+                for path in saved {
+                    let target = Self.favorite(path, movedFrom: oldRoot, to: newRoot)
+                    if seen.insert(target).inserted {
+                        paths.append(target)
+                        aliases[target] = next.favoriteAliases[path]
+                    }
+                }
+                next.files.favorites = paths
+                next.favoriteAliases = aliases
             }
         } catch {
-            FilaLog.error("favourites not moved to the new install root: \(error)")
+            FilaLog.error("local preferences not moved to the new install root: \(error)")
         }
+    }
+
+    private func restoreNavigationPreferences(_ files: inout FileBackendPreferences) {
+        func restore(_ path: ServicePath) -> ServicePath {
+            restoredNavigationPath(absolutePath(path)).flatMap(servicePath(forAbsolute:)) ?? path
+        }
+        files.lastDirectory = files.lastDirectory.map(restore)
+        var seen = Set<ServicePath>()
+        files.recents = files.recents.compactMap { visit in
+            let target = restore(visit.path)
+            return seen.insert(target).inserted ? .init(path: target, visited: visit.visited) : nil
+        }
+        var layouts: [ServicePath: BrowserLayout] = [:]
+        for (path, layout) in files.folderLayouts.sorted(by: { $0.key.description < $1.key.description }) {
+            let target = restore(path)
+            if target == path || layouts[target] == nil {
+                layouts[target] = layout
+            }
+        }
+        files.folderLayouts = layouts
+    }
+
+    private func navigationPreferencePath(_ path: ServicePath) -> ServicePath {
+        let absolute = absolutePath(path)
+        let stored = storedNavigationPath(absolute)
+        guard stored != absolute else { return path }
+        return restoredNavigationPath(stored).flatMap(servicePath(forAbsolute:)) ?? path
     }
 
     /// `path` under `newRoot` when it was under `oldRoot`, otherwise `path`.
@@ -281,13 +469,15 @@ public class LocalFileBackend: FileBackend {
 
     public func recordVisit(_ path: ServicePath) throws {
         guard recordsVisits else { return }
-        try update { $0.files.noteVisit(path, at: Date()) }
+        let target = navigationPreferencePath(path)
+        try update { $0.files.noteVisit(target, at: Date()) }
     }
 
     /// A recent that is gone from disk is dropped, not left to fail again.
     public func forgetVisit(_ path: ServicePath) throws {
-        guard recents.contains(where: { $0.path == path }) else { return }
-        try update { $0.files.recents.removeAll { $0.path == path } }
+        let target = navigationPreferencePath(path)
+        guard recents.contains(where: { $0.path == target }) else { return }
+        try update { $0.files.recents.removeAll { $0.path == target } }
     }
 
     public func setRecordsVisits(_ enabled: Bool) throws {
@@ -309,8 +499,9 @@ public class LocalFileBackend: FileBackend {
     }
 
     public func setLastDirectory(_ path: ServicePath) throws {
-        guard lastDirectory != path else { return }
-        try update(publishes: false) { $0.files.lastDirectory = path }
+        let target = navigationPreferencePath(path)
+        guard lastDirectory != target else { return }
+        try update(publishes: false) { $0.files.lastDirectory = target }
     }
 
     public var sortKey: FileSortKey {
@@ -337,11 +528,12 @@ public class LocalFileBackend: FileBackend {
     }
 
     public func layout(for path: ServicePath) -> BrowserLayout {
-        preferences.files.layout(for: path)
+        preferences.files.layout(for: navigationPreferencePath(path))
     }
 
     public func setLayout(_ layout: BrowserLayout, for path: ServicePath) throws {
-        try update(publishes: false) { $0.files.setLayout(layout, for: path) }
+        let target = navigationPreferencePath(path)
+        try update(publishes: false) { $0.files.setLayout(layout, for: target) }
     }
 
     // MARK: - Presets
@@ -388,7 +580,8 @@ public class LocalFileBackend: FileBackend {
         BackendSidebar(
             places: places(),
             favorites: favorites.map { path in
-                SidebarRow(id: "favorite:\(path)", location: location(path), path: path, kind: .favorite)
+                let kind = preferences.favoriteAliases[path].map(SidebarRow.Kind.named) ?? .favorite
+                return SidebarRow(id: "favorite:\(path)", location: location(path), path: path, kind: kind)
             },
             recents: recents.map { SidebarVisit(location: location($0.path), path: $0.path, visited: $0.visited) },
         )

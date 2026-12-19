@@ -12,6 +12,8 @@ import UniformTypeIdentifiers
 /// implementation and no module builds these for itself.
 @MainActor
 final class AppBackendShell: BackendShell {
+    var foldersFirst: Bool { AppPreferences.shared.foldersFirst }
+
     private var session: FileSession {
         .shared
     }
@@ -93,10 +95,6 @@ final class AppBackendShell: BackendShell {
         FilePresentation.image(kind: isDirectory ? .directory : .regular, name: name)
     }
 
-    func rootArtwork(for root: BackendRoot) -> UIImage? {
-        SidebarLocation.image(for: root)
-    }
-
     func withProgress<T: Sendable>(
         title: String,
         message: String,
@@ -107,33 +105,9 @@ final class AppBackendShell: BackendShell {
         try await ProgressCard.run(title: title, message: message, cancellable: cancellable, from: presenter, operation: operation)
     }
 
-    /// The app's own viewer over the snapshot, chosen by format like any
-    /// local file. Whatever screen the open put on top — pushed or
-    /// presented — carries the release with it; an open that showed
-    /// nothing releases at once.
-    func preview(_ file: URL, title: String, from presenter: UIViewController, released: @escaping () -> Void) {
+    func preview(_ snapshot: StagedViewerFile, from presenter: UIViewController) {
         Task { @MainActor in
-            await presenter.openFile(at: file.path, session: session)
-            let shown: UIViewController? = if let top = presenter.navigationController?.topViewController, top !== presenter {
-                top
-            } else if let presented = presenter.presentedViewController {
-                presented
-            } else {
-                nil
-            }
-            guard let shown else {
-                released()
-                return
-            }
-            ReleaseOnDeinit.attach(to: shown, released)
-            // The snapshot sits in a workspace nobody should see: the viewer
-            // continues the share's crumbs with the file, and a crumb on the
-            // share's folders does what it does on the share's screen.
-            if let content = shown as? TabContentViewController, let source = presenter as? TabContentViewController {
-                content.decorationSource = DetailDecoration(
-                    parent: source, title: title, target: file.path, icon: fileIcon(named: title, isDirectory: false),
-                )
-            }
+            await presenter.openFile(at: snapshot.file.path, session: session, snapshot: snapshot)
         }
     }
 
@@ -142,47 +116,12 @@ final class AppBackendShell: BackendShell {
         front?.replace(screen)
     }
 
-    /// The favourites as one menu: what a catalogue root's crumb offers on a
-    /// tap, the way a folder's crumb does. A catalogue has no folder of its own
-    /// to save and nothing above it in the trail, so the saved folders are the
-    /// whole of the menu — and with none saved it would open empty, which is
-    /// why the places stand in for it then.
-    var favoritesMenu: UIMenu {
-        guard !FileSession.shared.favoritePaths.isEmpty else { return placesMenu }
-        return UIMenu(children: [
-            FilaMenu.favoriteItems { [weak self] path in self?.front?.open(path) },
-        ])
-    }
-
-    /// The sidebar's destinations as one menu: a catalogue root's crumb on a
-    /// long press. A folder opens in the tab it is picked in; a catalogue or a
-    /// server goes through the same jump its row in the sidebar does.
-    var placesMenu: UIMenu {
-        UIMenu(title: String(localized: "Places"), children: [
-            UIDeferredMenuElement.uncached { [weak self] done in
-                done(FilaMenu.placeActions(
-                    open: { [weak self] path in self?.front?.open(path) },
-                    openLocation: { [weak self] location in self?.open(location) },
-                ))
-            },
-        ])
-    }
-
     /// The split view of the front window. A module screen lives inside it, but
     /// on a phone the sidebar is a sheet it presented, and a presented screen
     /// has no split view above it to ask.
     private var front: RootSplitViewController? {
         (UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene)?
             .windows.first { $0.isKeyWindow }?.rootViewController as? RootSplitViewController
-    }
-
-    /// Over whatever is on top of the page's window: a page's More can be on
-    /// a sheet (Properties), and an iPad can have two windows.
-    func presentSettings(from presenter: UIViewController) {
-        TopPresenter.whenReady(from: presenter.view.window?.rootViewController) { top in
-            guard !Self.shows(SettingsViewController.self, top) else { return }
-            top.presentSettings()
-        }
     }
 
     /// Whether `top` is already the sheet of that screen: a second tap while
@@ -240,24 +179,5 @@ final class AppBackendShell: BackendShell {
         _ receive: @escaping @MainActor ([String]) async -> Void,
     ) {
         FileDrop.receiveFiles(items, conformingTo: types, from: presenter, receive)
-    }
-}
-
-/// A snapshot's workspace lives as long as the screen showing it; this
-/// rides on that screen and runs the release when it is gone.
-private final class ReleaseOnDeinit {
-    private static var key = 0
-    private let release: () -> Void
-
-    private init(_ release: @escaping () -> Void) {
-        self.release = release
-    }
-
-    static func attach(to owner: AnyObject, _ release: @escaping () -> Void) {
-        objc_setAssociatedObject(owner, &key, ReleaseOnDeinit(release), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-    }
-
-    deinit {
-        release()
     }
 }

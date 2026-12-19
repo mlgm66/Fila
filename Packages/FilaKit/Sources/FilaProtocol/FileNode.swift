@@ -73,6 +73,7 @@ public struct FileNode: Sendable, Hashable {
     public var systemFlags: UInt32
     public var linkCount: UInt64
     public var inode: UInt64
+    public var directoryEntryCount: UInt32?
     /// Present only when `kind == .symbolicLink`.
     public var link: SymbolicLink?
 
@@ -91,6 +92,7 @@ public struct FileNode: Sendable, Hashable {
         linkCount: UInt64,
         inode: UInt64,
         link: SymbolicLink? = nil,
+        directoryEntryCount: UInt32? = nil,
     ) {
         self.name = name
         self.kind = kind
@@ -106,6 +108,7 @@ public struct FileNode: Sendable, Hashable {
         self.linkCount = linkCount
         self.inode = inode
         self.link = link
+        self.directoryEntryCount = directoryEntryCount
     }
 
     /// Dotfile, or the BSD `UF_HIDDEN` flag Finder and Filza both honour.
@@ -125,15 +128,8 @@ public struct FileNode: Sendable, Hashable {
         kind == .directory || link?.resolvedKind == .directory
     }
 
-    /// A regular file, or a link that resolves to one: the only items with
-    /// bytes to hand over, and so the only ones a share sheet can carry.
-    /// Nothing else has any — a folder, a fifo, a socket, a device — and
-    /// reaching for them is `open(2)` followed by `read(2)`: the `fstat` in
-    /// `DescriptorIO.copyAndClose` refuses a path that is not `S_IFREG` with
-    /// `EINVAL`, and a socket or a dangling link cannot even be opened. A menu
-    /// that offered one said "Invalid argument" and nothing else.
     public var isShareable: Bool {
-        kind == .regular || link?.resolvedKind == .regular
+        kind == .directory || kind == .regular || link?.resolvedKind == .regular
     }
 }
 
@@ -245,6 +241,7 @@ public struct AttributeChange: Sendable, Hashable {
     public var systemFlags: UInt32?
     /// A nil value removes the attribute; a non-nil one sets it.
     public var extendedAttribute: (name: String, value: Data?)?
+    public var tagExpectation: FileTagWriteExpectation?
     /// Apply to every entry beneath the path as well. Owner and mode changes on
     /// a tree are the one bulk edit users genuinely need; anything larger is a
     /// job.
@@ -258,6 +255,7 @@ public struct AttributeChange: Sendable, Hashable {
         accessed: Double? = nil,
         systemFlags: UInt32? = nil,
         extendedAttribute: (name: String, value: Data?)? = nil,
+        tagExpectation: FileTagWriteExpectation? = nil,
         isRecursive: Bool = false,
     ) {
         self.mode = mode
@@ -267,6 +265,7 @@ public struct AttributeChange: Sendable, Hashable {
         self.accessed = accessed
         self.systemFlags = systemFlags
         self.extendedAttribute = extendedAttribute
+        self.tagExpectation = tagExpectation
         self.isRecursive = isRecursive
     }
 
@@ -275,7 +274,7 @@ public struct AttributeChange: Sendable, Hashable {
             && lhs.modified == rhs.modified && lhs.accessed == rhs.accessed
             && lhs.systemFlags == rhs.systemFlags && lhs.isRecursive == rhs.isRecursive
             && lhs.extendedAttribute?.name == rhs.extendedAttribute?.name
-            && lhs.extendedAttribute?.value == rhs.extendedAttribute?.value
+            && lhs.extendedAttribute?.value == rhs.extendedAttribute?.value && lhs.tagExpectation == rhs.tagExpectation
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -287,6 +286,7 @@ public struct AttributeChange: Sendable, Hashable {
         hasher.combine(systemFlags)
         hasher.combine(extendedAttribute?.name)
         hasher.combine(extendedAttribute?.value)
+        hasher.combine(tagExpectation)
         hasher.combine(isRecursive)
     }
 }

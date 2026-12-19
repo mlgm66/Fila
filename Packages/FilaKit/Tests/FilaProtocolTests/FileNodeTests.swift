@@ -1,12 +1,7 @@
 import FilaProtocol
 import Testing
 
-// A share sheet carries an item's bytes, and getting them is `open(2)` then
-// `read(2)`. Only a regular file answers that with content; every other kind
-// is a path that opens and then refuses, which is the "Invalid argument" a
-// folder used to answer with.
-
-@Suite("Only an item with bytes can be shared")
+@Suite("File node capabilities")
 struct FileNodeTests {
     @Test
     func `A regular file is shareable`() {
@@ -18,8 +13,8 @@ struct FileNodeTests {
         #expect(node(.symbolicLink, link: SymbolicLink(target: "/etc/hosts", resolvedKind: .regular)).isShareable)
     }
 
-    @Test(arguments: [FileKind.directory, .fifo, .socket, .blockDevice, .characterDevice, .unknown])
-    func `A node that is not a regular file is not shareable`(_ kind: FileKind) {
+    @Test(arguments: [FileKind.fifo, .socket, .blockDevice, .characterDevice, .unknown])
+    func `Special files cannot be shared`(_ kind: FileKind) {
         #expect(!node(kind).isShareable)
     }
 
@@ -33,15 +28,21 @@ struct FileNodeTests {
         #expect(!node(.symbolicLink, link: SymbolicLink(target: "/missing", resolvedKind: nil)).isShareable)
     }
 
-    /// The two rules are separate: a folder is somewhere to go and nothing to
-    /// hand over, and a regular file is the other way round.
+    @Test(arguments: [nil as UInt32?, 0, 1])
+    func `Directory occupancy retains all three states over XPC`(entryCount: UInt32?) {
+        var folder = node(.directory)
+        folder.directoryEntryCount = entryCount
+        #expect(FileNode(decoding: folder.encoded()) == folder)
+    }
+
     @Test
-    func `Navigation and sharing never both hold`() {
-        for kind in [FileKind.regular, .directory, .fifo, .socket, .blockDevice, .characterDevice, .unknown] {
-            #expect(!(node(kind).isNavigable && node(kind).isShareable))
-        }
-        #expect(node(.directory).isNavigable)
-        #expect(node(.symbolicLink, link: SymbolicLink(target: "/tmp", resolvedKind: .directory)).isNavigable)
+    func `A folder can be browsed and shared while a link to a folder can be browsed`() {
+        let folder = node(.directory)
+        #expect(folder.isNavigable)
+        #expect(folder.isShareable)
+        let link = node(.symbolicLink, link: SymbolicLink(target: "/tmp", resolvedKind: .directory))
+        #expect(link.isNavigable)
+        #expect(!link.isShareable)
     }
 
     private func node(_ kind: FileKind, link: SymbolicLink? = nil) -> FileNode {

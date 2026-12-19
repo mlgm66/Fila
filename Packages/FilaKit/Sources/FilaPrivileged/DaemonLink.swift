@@ -20,7 +20,7 @@ public final class DaemonLink: PrivilegedFileAccess, @unchecked Sendable {
     /// Progress and completion for every running job, in arrival order —
     /// owned here rather than by either service, because the app starts
     /// reading it before the handshake has chosen one. See `FileEventStreams`.
-    public var jobEvents: AsyncStream<JobUpdate> {
+    public var jobEvents: JobUpdates {
         streams.jobEvents
     }
 
@@ -37,27 +37,6 @@ public final class DaemonLink: PrivilegedFileAccess, @unchecked Sendable {
     /// When the first lookup missed. See `graceHasElapsed`.
     private var firstMiss: Date?
     private let grace: TimeInterval
-
-    /// The connection to `filad` went away.
-    ///
-    /// It matters because of what the daemon does when a peer disconnects: it
-    /// cancels every job that peer started. So a lost link is not a delivery
-    /// problem to be retried — every running job is already over, and nothing
-    /// will ever arrive on `jobEvents` to say so. Without this, a copy that
-    /// died with the connection stays on screen at 40% forever, and anything
-    /// awaiting one waits forever with it.
-    ///
-    /// Set it once, before the first request. It is called on the connection's
-    /// own queue and may fire more than once for the same disconnection, so
-    /// whatever it does must be idempotent.
-    ///
-    /// Forwarded to the daemon backend, which is the only one that can lose a
-    /// link: the in-process backend has no connection to drop, and its jobs
-    /// cannot die with one.
-    public var onLinkLost: (@Sendable () -> Void)? {
-        get { daemon.onLinkLost }
-        set { daemon.onLinkLost = newValue }
-    }
 
     public convenience init() {
         self.init(daemonIsInstalled: DaemonInstallation.isInstalled(besideBundleAt: Bundle.main.bundleURL))
@@ -276,6 +255,12 @@ public final class DaemonLink: PrivilegedFileAccess, @unchecked Sendable {
         try await service().replaceItem(at: target, withTemporary: temporary)
     }
 
+    public func replaceItemWithBackup(
+        at target: String, withTemporary temporary: String, expecting version: FileVersion,
+    ) async throws -> FileReplacement {
+        try await service().replaceItemWithBackup(at: target, withTemporary: temporary, expecting: version)
+    }
+
     public func mountPoints() async throws -> [MountPoint] {
         try await service().mountPoints()
     }
@@ -295,7 +280,7 @@ public final class DaemonLink: PrivilegedFileAccess, @unchecked Sendable {
     /// sources: [root], query: …)` — and its matches arrive on `searchResults`
     /// while its progress and completion arrive on `jobEvents` like any other
     /// job's. Stopping a search early is `cancelJob`.
-    public func startJob(_ job: JobRequest) async throws -> UInt64 {
+    public func startJob(_ job: JobRequest) async throws -> LocalJobID {
         try await service().startJob(job)
     }
 
@@ -391,7 +376,7 @@ public final class DaemonLink: PrivilegedFileAccess, @unchecked Sendable {
         return identifier.owner != nil && xpc_dictionary_get_bool(reply, FilaWireKey.terminalExited)
     }
 
-    public func cancelJob(_ identifier: UInt64) async throws {
+    public func cancelJob(_ identifier: LocalJobID) async throws {
         try await service().cancelJob(identifier)
     }
 

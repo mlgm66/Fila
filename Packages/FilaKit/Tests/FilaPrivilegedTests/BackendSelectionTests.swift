@@ -132,8 +132,8 @@ struct BackendSelectionTests {
 
         let identifier = try await link.startJob(JobRequest(kind: .delete, sources: [root + "/one"], useTrash: false))
         var completed = false
-        for await update in link.jobEvents where update.identifier == identifier {
-            if case .completed = update.event {
+        for await case let .event(id, event) in link.jobEvents where id == identifier {
+            if case .completed = event {
                 completed = true
                 break
             }

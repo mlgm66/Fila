@@ -28,6 +28,11 @@ struct FileSearchResult: Hashable {
 enum FileSearch {
     static let resultLimit = 10000
 
+    struct Coverage {
+        var skippedLinks = 0
+        var skippedFolders = 0
+    }
+
     /// Breadth-first so shallow hits — the ones the user usually meant — arrive
     /// first. Streams matches as it goes and stops the moment the task is
     /// cancelled, which is what leaving the screen does, or once `limit`
@@ -38,21 +43,19 @@ enum FileSearch {
     /// long time, and a screen that cannot say where it has got to is
     /// indistinguishable from one that has stopped.
     ///
-    /// Returns how many links to directories were passed over without being
-    /// entered, so the screen can say that what lies behind them was not
-    /// searched.
+    /// 起点读取失败时报告错误；不可读的子目录与未跟随的链接计入覆盖范围。
     @MainActor
     @discardableResult
     static func run(
         root: String,
-        needle: String,
+        criteria: FileSearchCriteria,
         session: FileSession,
         limit: Int = resultLimit,
         onVisit: @MainActor (String) -> Void,
         onHit: @MainActor (FileSearchResult) -> Void,
-    ) async -> Int {
-        let needle = needle.lowercased()
-        guard !needle.isEmpty, limit > 0 else { return 0 }
+    ) async throws -> Coverage {
+        guard criteria.isActive, limit > 0 else { return Coverage() }
+        let needle = criteria.text
         // The needle is what the user typed, not a path and not content. A
         // search that "found nothing" is nearly always a search of the wrong
         // root, and this is the pair of lines that shows it.
@@ -64,13 +67,14 @@ enum FileSearch {
         var frontier = [root]
         var next = 0
         var found = 0
-        var skippedLinks = 0
+        var coverage = Coverage()
         // One exit line however the walk ends — the limit, the cancellation
         // that leaving the screen causes, or running out of frontier. There
         // are four returns and they should not each carry their own.
         defer {
             FilaLog.info(
-                "search \"\(needle)\" ended: \(found) hit(s), \(skippedLinks) link(s) not entered"
+                "search \"\(needle)\" ended: \(found) hit(s), "
+                    + "\(coverage.skippedLinks) link(s) not entered, \(coverage.skippedFolders) unreadable folder(s)"
                     + (Task.isCancelled ? ", cancelled" : "")
                     + ", \(Int(Date().timeIntervalSince(startedAt) * 1000))ms",
             )
@@ -79,7 +83,7 @@ enum FileSearch {
             let directory = frontier[next]
             frontier[next] = ""
             next += 1
-            guard !Task.isCancelled else { return skippedLinks }
+            try Task.checkCancellation()
             onVisit(directory)
             // A directory being listed is live, so a name can come back on
             // two pages, and a name queued twice would walk its whole subtree
@@ -90,17 +94,17 @@ enum FileSearch {
             var seen: Set<String> = []
             do {
                 // Page by page, never collected first: a folder too large to
-                // be held as one listing is still searched, all of it. One
-                // that cannot be read is passed over, the way `find` does.
+                // be held as one listing is still searched, all of it.
                 for try await page in DirectoryReader.pages(in: directory, session: session) {
                     for node in page where seen.insert(node.name).inserted {
-                        guard !Task.isCancelled else { return skippedLinks }
+                        try Task.checkCancellation()
+                        guard criteria.includesHidden || !node.isHidden else { continue }
                         let hit = FileSearchResult(directory: directory, node: node)
-                        if node.name.lowercased().contains(needle) {
+                        if criteria.matches(node) {
                             onHit(hit)
                             found += 1
                             if found >= limit {
-                                return skippedLinks
+                                return coverage
                             }
                         }
                         // Symlinks are not followed: a jailbroken filesystem is
@@ -112,14 +116,16 @@ enum FileSearch {
                         if node.kind == .directory {
                             frontier.append(hit.path)
                         } else if node.kind == .symbolicLink, node.link?.resolvedKind == .directory {
-                            skippedLinks += 1
+                            coverage.skippedLinks += 1
                         }
                     }
                 }
             } catch {
-                continue
+                try Task.checkCancellation()
+                if next == 1 || error is CancellationError { throw error }
+                coverage.skippedFolders += 1
             }
         }
-        return skippedLinks
+        return coverage
     }
 }

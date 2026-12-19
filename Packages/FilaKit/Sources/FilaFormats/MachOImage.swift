@@ -118,7 +118,7 @@ public struct MachOImage: Sendable {
         let count: UInt32 = try index.bigEndian(at: 8)
         // A superblob holds a handful of blobs; a count in the thousands is a
         // corrupt length being used to make us read the whole file.
-        guard count <= 64 else { throw FormatFailure.damaged("its code signature could not be read") }
+        guard count <= 64 else { throw FormatFailure.damaged(.unreadableSignature) }
 
         for position in 0 ..< Int(count) {
             let blobOffset: UInt32 = try index.bigEndian(at: 12 + position * 8 + 4)
@@ -130,7 +130,7 @@ public struct MachOImage: Sendable {
 
             let length: UInt32 = try header.bigEndian(at: 4)
             guard length > 8, Int64(blobOffset) + Int64(length) <= signature.byteCount else {
-                throw FormatFailure.damaged("its entitlements are truncated")
+                throw FormatFailure.damaged(.truncatedEntitlements)
             }
             guard Int64(length) - 8 <= maximumByteCount else {
                 throw FormatFailure.tooLarge(byteCount: Int64(length) - 8, limit: maximumByteCount)
@@ -146,7 +146,7 @@ public struct MachOImage: Sendable {
         let count: UInt32 = try header.integer(at: 4, bigEndian: bigEndian)
         // `lipo` itself refuses more than a handful; anything beyond this is a
         // length field being used to make us allocate.
-        guard count > 0, count <= 8 else { throw FormatFailure.damaged("its list of architectures could not be read") }
+        guard count > 0, count <= 8 else { throw FormatFailure.damaged(.unreadableArchitectures) }
 
         let entrySize = is64 ? 32 : 20
         let table = try reader.read(at: 8, count: Int(count) * entrySize)
@@ -160,7 +160,7 @@ public struct MachOImage: Sendable {
                     let checkedOffset = try Int64(exactly: table.integer(at: base + 8, bigEndian: bigEndian) as UInt64),
                     let checkedCount = try Int64(exactly: table.integer(at: base + 16, bigEndian: bigEndian) as UInt64)
                 else {
-                    throw FormatFailure.damaged("one of its architectures is invalid")
+                    throw FormatFailure.damaged(.invalidArchitecture)
                 }
                 offset = checkedOffset
                 byteCount = checkedCount
@@ -169,7 +169,7 @@ public struct MachOImage: Sendable {
                 byteCount = try Int64(table.integer(at: base + 12, bigEndian: bigEndian) as UInt32)
             }
             guard offset >= Int64(8 + Int(count) * entrySize) else {
-                throw FormatFailure.damaged("its architecture list is invalid")
+                throw FormatFailure.damaged(.invalidArchitectureList)
             }
             let header = try reader.read(at: offset, count: 24)
             let magic: UInt32 = try header.littleEndian(at: 0)
@@ -188,7 +188,7 @@ public struct MachOImage: Sendable {
 
     private static func slice(_ reader: DescriptorReader, at offset: Int64, byteCount: Int64) throws -> Slice {
         guard offset >= 0, offset <= reader.byteCount, byteCount > 0, byteCount <= reader.byteCount - offset else {
-            throw FormatFailure.damaged("one of its architectures is missing from the file")
+            throw FormatFailure.damaged(.missingArchitecture)
         }
 
         let header = try reader.read(at: offset, count: Int(min(byteCount, 32)))
@@ -203,7 +203,7 @@ public struct MachOImage: Sendable {
         default: throw FormatFailure.notRecognised
         }
         let headerByteCount = is64 ? 32 : 28
-        guard byteCount >= headerByteCount else { throw FormatFailure.damaged("its Mach-O header is truncated") }
+        guard byteCount >= headerByteCount else { throw FormatFailure.damaged(.truncatedMachHeader) }
         func headerWord(_ at: Int) throws -> UInt32 {
             try header.integer(at: at, bigEndian: bigEndian)
         }
@@ -229,10 +229,10 @@ public struct MachOImage: Sendable {
         let commandCount = try headerWord(16)
         let commandsByteCount = try headerWord(20)
         guard Int64(commandsByteCount) <= min(byteCount - Int64(headerByteCount), maximumLoadCommandByteCount) else {
-            throw FormatFailure.damaged("its header describes more data than the file holds")
+            throw FormatFailure.damaged(.headerExceedsFile)
         }
         guard commandCount <= 16384, UInt64(commandCount) * 8 <= commandsByteCount else {
-            throw FormatFailure.damaged("its header is too large to read")
+            throw FormatFailure.damaged(.headerTooLarge)
         }
 
         let commands = try reader.read(at: offset + (is64 ? 32 : 28), count: Int(commandsByteCount))
@@ -243,12 +243,12 @@ public struct MachOImage: Sendable {
         var cursor = 0
         for _ in 0 ..< commandCount {
             guard cursor + 8 <= commands.count else {
-                throw FormatFailure.damaged("its load command list is truncated")
+                throw FormatFailure.damaged(.truncatedLoadCommands)
             }
             let command = try word(cursor)
             let size = try Int(word(cursor + 4))
             guard size >= 8, size % (is64 ? 8 : 4) == 0, size <= commands.count - cursor else {
-                throw FormatFailure.damaged("part of its header is the wrong size")
+                throw FormatFailure.damaged(.invalidHeaderSize)
             }
 
             switch command {
@@ -287,7 +287,7 @@ public struct MachOImage: Sendable {
             }
             cursor += size
         }
-        guard cursor == commands.count else { throw FormatFailure.damaged("its load commands do not match the header") }
+        guard cursor == commands.count else { throw FormatFailure.damaged(.mismatchedLoadCommands) }
         return slice
     }
 

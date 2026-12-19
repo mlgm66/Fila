@@ -20,12 +20,10 @@ public enum FormatFailure: Error, Sendable, Hashable {
     /// Also where libarchive's own message lands: *Truncated ZIP file data* says
     /// more about a file than any sentence written here could, so it is carried
     /// through rather than flattened into a generic failure.
-    case damaged(String)
+    case damaged(Detail)
 
-    /// Well-formed and understood, but not something this module does: an
-    /// encrypted zip member, an lzop stream, an OpenStep plist asked to be
-    /// written back.
-    case unsupported(String)
+    /// 格式有效，但当前模块无法处理。
+    case unsupported(Detail)
 
     /// Refused before allocating. Reaching for `Data(count:)` with a number
     /// that came out of a file is how a viewer for a 4 GB file becomes a

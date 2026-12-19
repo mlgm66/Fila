@@ -1,8 +1,6 @@
 import FilaBackendUI
 import FilaClient
 import FilaProtocol
-import SnapKit
-import Then
 import UIKit
 
 /// Native grouped settings with direct feature, diagnostic and about destinations.
@@ -29,8 +27,8 @@ final class SettingsViewController: UIViewController {
         case groups
         case operations
         case connectivity
-        case branding
         case about
+        case branding
         case backends
     }
 
@@ -39,10 +37,11 @@ final class SettingsViewController: UIViewController {
     /// from `hello` at configure time, which is why flipping a switch needs no
     /// mirrored copy of the setting to keep in step.
     private enum Row: Hashable {
-        case general, sharing, servers, about
+        case general, fileAssociations, fileViewers, sharing, servers, about
         case tasks
         case log
         case version
+        case upstreamSource, currentSource, socialProfile
         case daemon
         case protocolVersion
         case installRoot
@@ -51,6 +50,15 @@ final class SettingsViewController: UIViewController {
         /// this build composed over is itself the answer, and the two
         /// compositions differ.
         case backend(String)
+
+        var externalURL: URL? {
+            switch self {
+            case .upstreamSource: URL(string: "https://github.com/owngoal-dev/Fila")
+            case .currentSource: URL(string: "https://github.com/mlgm66/Fila")
+            case .socialProfile: URL(string: "https://x.com/mlgm66")
+            default: nil
+            }
+        }
     }
 
     private var collectionView: UICollectionView!
@@ -68,23 +76,7 @@ final class SettingsViewController: UIViewController {
         }
         view.backgroundColor = .systemGroupedBackground
 
-        let configuration = UICollectionLayoutListConfiguration(appearance: .insetGrouped).with {
-            $0.headerMode = .supplementary
-            $0.footerMode = .supplementary
-        }
-        collectionView = UICollectionView(
-            frame: .zero,
-            collectionViewLayout: UICollectionViewCompositionalLayout.list(using: configuration),
-        )
-        collectionView.delegate = self
-        if page != .main {
-            collectionView.contentInset.bottom = FilaUI.Spacing.settingsTail
-        }
-        view.addSubview(collectionView)
-        collectionView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
-        }
-
+        collectionView = makeInsetGroupedList(bottomInset: page == .main ? 0 : FilaUI.Spacing.settingsTail)
         buildDataSource()
         apply()
 
@@ -103,46 +95,21 @@ final class SettingsViewController: UIViewController {
         let cell = UICollectionView.CellRegistration<UICollectionViewListCell, Row> { [weak self] cell, _, row in
             self?.configure(cell, for: row)
         }
-        let header = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
-            elementKind: UICollectionView.elementKindSectionHeader,
-        ) { [weak self] view, _, indexPath in
-            var content = UIListContentConfiguration.groupedHeader()
-            content.text = self?.dataSource.sectionIdentifier(for: indexPath.section).flatMap(Self.header)
-            view.contentConfiguration = content
-        }
-        let footer = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
-            elementKind: UICollectionView.elementKindSectionFooter,
-        ) { [weak self] view, _, indexPath in
-            var content = UIListContentConfiguration.groupedFooter()
-            // An instance method, not a static one: the About footer depends on
-            // which backend answered, which is state.
-            if let self, let section = dataSource.sectionIdentifier(for: indexPath.section) {
-                content.text = self.footer(for: section)
-            }
-            if self?.dataSource.sectionIdentifier(for: indexPath.section) == .branding {
-                content.text = "OwnGoal Studio × AI"
-                content.textProperties.alignment = .center
-                content.textProperties.color = .tertiaryLabel
-                // The same room above and below: the line is the end of
-                // the page, and the page's own bottom inset is left off
-                // so the two do not add up under it.
-                content.directionalLayoutMargins.top = FilaUI.Spacing.settingsTail
-                content.directionalLayoutMargins.bottom = FilaUI.Spacing.settingsTail
-            }
-            view.contentConfiguration = content
-        }
-
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collection, indexPath, row in
             collection.dequeueConfiguredReusableCell(using: cell, for: indexPath, item: row)
         }
-        dataSource.supplementaryViewProvider = { collection, kind, indexPath in
-            switch kind {
-            case UICollectionView.elementKindSectionHeader:
-                collection.dequeueConfiguredReusableSupplementary(using: header, for: indexPath)
-            default:
-                collection.dequeueConfiguredReusableSupplementary(using: footer, for: indexPath)
-            }
-        }
+        dataSource.installGroupedHeadersAndFooters(
+            header: Self.header,
+            footer: { [weak self] section, content in
+                content.text = self?.footer(for: section)
+                if section == .branding {
+                    content.textProperties.alignment = .center
+                    content.textProperties.numberOfLines = 0
+                    content.directionalLayoutMargins.top = FilaUI.Spacing.settingsTail
+                    content.directionalLayoutMargins.bottom = FilaUI.Spacing.settingsTail
+                }
+            },
+        )
     }
 
     private func apply() {
@@ -153,10 +120,10 @@ final class SettingsViewController: UIViewController {
             // Servers only where a module offers a way to add one: a
             // build without a remote module has no page to push.
             let servers: [Row] = BackendComposition.registry.connectionSetups.isEmpty ? [] : [.servers]
-            snapshot.appendItems([.general], toSection: .groups)
+            snapshot.appendItems([.general, .fileAssociations, .fileViewers], toSection: .groups)
             snapshot.appendItems([.tasks, .log], toSection: .operations)
             snapshot.appendItems([.sharing] + servers, toSection: .connectivity)
-            snapshot.appendItems([.version, .about, .license], toSection: .about)
+            snapshot.appendItems([.version, .upstreamSource, .currentSource, .socialProfile, .about, .license], toSection: .about)
         case .about:
             snapshot.appendSections([.about, .backends])
             snapshot.appendItems([.daemon, .protocolVersion, .installRoot], toSection: .about)
@@ -174,9 +141,14 @@ final class SettingsViewController: UIViewController {
     // MARK: - Rows
 
     private func configure(_ cell: UICollectionViewListCell, for row: Row) {
+        cell.accessibilityTraits.remove(.link)
         switch row {
         case .general:
             configureDisclosure(cell, title: String(localized: "General"))
+        case .fileAssociations:
+            configureDisclosure(cell, title: String(localized: "File Associations"))
+        case .fileViewers:
+            configureDisclosure(cell, title: String(localized: "File Viewers"))
         case .sharing:
             configureDisclosure(cell, title: String(localized: "File Sharing"))
         case .tasks:
@@ -189,6 +161,12 @@ final class SettingsViewController: UIViewController {
             configureDisclosure(cell, title: String(localized: "Log"))
         case .version:
             configureFact(cell, title: String(localized: "Version"), value: Self.version(of: .main))
+        case .upstreamSource:
+            configureLink(cell, title: String(localized: "Upstream Source"), value: "owngoal-dev/Fila")
+        case .currentSource:
+            configureLink(cell, title: String(localized: "Current Source"), value: "mlgm66/Fila")
+        case .socialProfile:
+            configureLink(cell, title: "X", value: "@mlgm66")
         case .daemon:
             configureFact(cell, title: String(localized: "Daemon"), value: daemonState)
         case .protocolVersion:
@@ -262,24 +240,32 @@ final class SettingsViewController: UIViewController {
         cell.accessories = []
     }
 
+    private func configureLink(_ cell: UICollectionViewListCell, title: String, value: String) {
+        configureFact(cell, title: title, value: value)
+        let symbol = UIImage.SymbolConfiguration(textStyle: .footnote)
+        let arrow = UIImageView(image: UIImage(systemName: "arrow.up.right", withConfiguration: symbol))
+        arrow.isAccessibilityElement = false
+        cell.accessories = [.customView(configuration: .init(customView: arrow, placement: .trailing()))]
+        cell.accessibilityTraits.insert(.link)
+    }
+
     // MARK: - Text
 
     private static func header(for section: Section) -> String? {
         switch section {
-        // The General row is the first thing on the page and says what it is;
-        // a header repeating the word above it would be the only header on
-        // this page that names its own single row.
         case .groups: nil
         case .operations: String(localized: "Operations")
         case .connectivity: String(localized: "Connectivity")
         case .backends: String(localized: "Backends")
-        case .branding: nil
         case .about: String(localized: "About")
+        case .branding: nil
         }
     }
 
     private func footer(for section: Section) -> String? {
         switch section {
+        case .branding:
+            String(localized: "Original project OwnGoal Studio · Fork maintained by mlgm")
         case .about:
             // The only place a user is ever told they are running the
             // unprivileged build, so it says what is true and what to do about
@@ -296,36 +282,43 @@ final class SettingsViewController: UIViewController {
             case .local(.container):
                 String(localized: "Fila is running without root access. iOS limits it to its own files and the files you open in it. Install the Fila .deb on a supported device for full access.")
             }
-        case .groups, .operations, .connectivity, .backends, .branding:
+        case .groups, .operations, .connectivity, .backends:
             nil
         }
     }
 
     private static func version(of bundle: Bundle?) -> String {
-        guard let info = bundle?.infoDictionary else { return "—" }
-        let short = info["CFBundleShortVersionString"] as? String ?? "—"
-        let build = info["CFBundleVersion"] as? String ?? "—"
-        return "\(short) (\(build))"
+        guard let short = bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return "—" }
+        let parts = short.split(separator: ".")
+        return parts.count == 3 && parts.last == "0" ? parts.prefix(2).joined(separator: ".") : short
     }
 }
 
 extension SettingsViewController: UICollectionViewDelegate {
-    /// Only disclosure rows navigate.
     func collectionView(_: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
         let row = dataSource.itemIdentifier(for: indexPath)
-        if row == .tasks {
+        if row == .tasks || row?.externalURL != nil {
             return true
         }
-        return [.general, .sharing, .servers, .about, .license, .log].contains(row)
+        return [.general, .fileAssociations, .fileViewers, .sharing, .servers, .about, .license, .log].contains(row)
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
+        let row = dataSource.itemIdentifier(for: indexPath)
+        if let url = row?.externalURL {
+            UIApplication.shared.open(url)
+            return
+        }
         // Pushed rather than presented: settings is itself usually a sheet, and
         // a sheet over a sheet leaves either screen at half the height it needs.
-        switch dataSource.itemIdentifier(for: indexPath) {
+        switch row {
         case .general:
             navigationController?.pushViewController(GeneralSettingsViewController(), animated: true)
+        case .fileAssociations:
+            navigationController?.pushViewController(FileViewerSettingsViewController(.associations), animated: true)
+        case .fileViewers:
+            navigationController?.pushViewController(FileViewerSettingsViewController(.viewers), animated: true)
         case .sharing:
             navigationController?.pushViewController(FileSharingViewController(), animated: true)
         case .tasks:
@@ -365,9 +358,9 @@ extension UIViewController {
         )
         settings.navigationItem.rightBarButtonItem?.accessibilityLabel = String(localized: "Close")
         if (presentedViewController as? UINavigationController)?.viewControllers.first is SidebarViewController {
-            dismiss(animated: true) { [weak self] in self?.presentAsFormSheet(navigation) }
+            dismiss(animated: true) { [weak self] in self?.presentAsSheet(navigation) }
         } else {
-            presentAsFormSheet(navigation)
+            presentAsSheet(navigation)
         }
     }
 }

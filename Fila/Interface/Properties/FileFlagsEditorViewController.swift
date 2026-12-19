@@ -53,14 +53,10 @@ final class FileFlagsEditorViewController: TabContentTableViewController {
         content.textProperties.numberOfLines = 0
         cell.contentConfiguration = content
         cell.selectionStyle = .none
-        let toggle = UISwitch()
-        toggle.isOn = flags & flag.mask != 0
-        toggle.accessibilityLabel = flag.label
-        toggle.addAction(UIAction { [weak self, weak toggle] _ in
-            guard let self, let toggle else { return }
-            flags = toggle.isOn ? flags | flag.mask : flags & ~flag.mask
-        }, for: .valueChanged)
-        cell.accessoryView = toggle
+        cell.accessoryView = UISwitch.filaToggle(isOn: flags & flag.mask != 0, label: flag.label) { [weak self] isOn in
+            guard let self else { return }
+            flags = isOn ? flags | flag.mask : flags & ~flag.mask
+        }
         return cell
     }
 }

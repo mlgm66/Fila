@@ -150,7 +150,8 @@ def main() -> int:
         found: set[str] = set()
         for build_dir in build_dirs:
             found |= extracted_keys(build_dir)
-        listed = set(json.loads(catalogue.read_text())["strings"])
+        # Xcode 会为 App Intents 元数据生成空键。
+        listed = set(json.loads(catalogue.read_text())["strings"]) - {""}
 
         missing = sorted(found - listed)
         orphaned = sorted(listed - found)

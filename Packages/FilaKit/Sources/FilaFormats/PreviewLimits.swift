@@ -32,6 +32,7 @@ public enum PreviewLimits {
         case .audio, .video, .binary, .machO, .text: return
         case .archive: limit = streamingFileByteCount
         case .propertyList: limit = textByteCount
+        case .html, .records: limit = TextPreview.maximumSourceBytes
         default: limit = fileByteCount
         }
         guard byteCount <= limit else { throw FormatFailure.tooLarge(byteCount: byteCount, limit: limit) }

@@ -1,5 +1,4 @@
 import FilaBackendUI
-import FilaLog
 import SnapKit
 import Then
 import UIKit
@@ -8,8 +7,8 @@ import UIKit
 /// directories; switching tabs never reconstructs an editor or its document.
 final class TabContainerViewController: UIViewController {
     private struct Content {
-        let navigation: UINavigationController
-        var preview: UIImage?
+        let navigation: TabNavigationController
+        var preview: TabPageSnapshot?
     }
 
     private enum Appearance {
@@ -37,10 +36,15 @@ final class TabContainerViewController: UIViewController {
     private var appearance: Appearance = .hidden
     /// The zoom or crossfade between a tab and the overview, while it runs.
     private var transition: UIViewPropertyAnimator?
-    /// False until the displayed child has had a run loop turn to reach the
-    /// screen. Unsettled pages must not replace a previously captured preview.
-    private var settled = false
+    private lazy var switcher = TabSwitcherViewController(content: self)
+    private lazy var gridNavigation: UINavigationController = {
+        let grid = UINavigationController(rootViewController: switcher)
+        grid.view.backgroundColor = .systemGroupedBackground
+        grid.setToolbarHidden(true, animated: false)
+        return grid
+    }()
     private var connectionTask: Task<Void, Never>?
+    private var appliesLaunchLocation = true
 
     init(store: BrowserTabStore) {
         self.store = store
@@ -54,7 +58,47 @@ final class TabContainerViewController: UIViewController {
 
     deinit { connectionTask?.cancel() }
 
-    var navigation: UINavigationController? {
+    func perform(_ action: TabActionBar.Action) {
+        guard let owner else { return }
+        if let transition, action == .tabs {
+            transition.isReversed.toggle()
+            return
+        }
+        switch action {
+        case .search:
+            if isShowingOverview {
+                showInstalledTab()
+            }
+            if (visibleTop as? TabContentViewController)?.search() == true { return }
+            let location = navigation?.viewControllers.last {
+                $0 is FileBrowserViewController || $0 is FileServiceBrowserViewController
+            }
+            if location is FileServiceBrowserViewController {
+                FeedbackAlert.show(
+                    String(localized: "Search This Folder"),
+                    message: String(localized: "Return to the server folder to search its files."),
+                )
+                return
+            }
+            let directory = (location as? FileBrowserViewController)?.directory ?? FileSession.shared.local.rootPath
+            owner.push(SearchViewController(root: directory))
+        case .recents:
+            owner.presentSidebar(.recents)
+        case .favorites:
+            owner.presentSidebar(.places)
+        case .settings:
+            guard owner.presentedViewController == nil else { return }
+            owner.presentSettings()
+        case .tabs:
+            if isShowingOverview {
+                showInstalledTab()
+            } else {
+                showTabSwitcher()
+            }
+        }
+    }
+
+    var navigation: TabNavigationController? {
         installedTabID.flatMap { tabs[$0]?.navigation }
     }
 
@@ -120,6 +164,10 @@ final class TabContainerViewController: UIViewController {
         }
         appearance = .visible
         refreshSidebarButton()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, appearance == .visible, !isShowingOverview, transition == nil else { return }
+            installGridBehindPage()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -141,6 +189,10 @@ final class TabContainerViewController: UIViewController {
         finishTransition()
     }
 
+    func skipLaunchLocation() {
+        appliesLaunchLocation = false
+    }
+
     func showCurrentTab() {
         // Resolve the backend before constructing BrowserTabStore's first tab. A
         // sandboxed launch must start at Home, not persist an inaccessible /.
@@ -155,6 +207,31 @@ final class TabContainerViewController: UIViewController {
                 }
             }
             return
+        }
+        if appliesLaunchLocation {
+            let preferences = AppPreferences.shared
+            let directory = preferences.launchDirectory
+            if preferences.launchLocation != .lastVisited {
+                store.selectLaunchDirectory(directory)
+            } else if !store.hasRestoredTabs, directory != FileSession.shared.local.rootPath {
+                if connectionTask == nil {
+                    showConnecting()
+                    connectionTask = Task { [weak self] in
+                        let details = try? await FileSession.shared.perform(retryOnDisconnect: true) {
+                            try await $0.details(of: directory)
+                        }
+                        guard !Task.isCancelled, let self else { return }
+                        connectionTask = nil
+                        if appliesLaunchLocation, details?.node.isNavigable == true {
+                            store.selectLaunchDirectory(directory)
+                        }
+                        skipLaunchLocation()
+                        showCurrentTab()
+                    }
+                }
+                return
+            }
+            skipLaunchLocation()
         }
         let tab = store.current
         showTab(tab.id) { makeNavigation(Self.browsers(for: tab)) }
@@ -176,6 +253,7 @@ final class TabContainerViewController: UIViewController {
         let navigation = TabNavigationController()
         navigation.owner = owner
         navigation.setViewControllers(stack, animated: false)
+        navigation.setToolbarHidden(navigation.topViewController?.toolbarItems?.isEmpty != false, animated: false)
         return navigation
     }
 
@@ -198,20 +276,13 @@ final class TabContainerViewController: UIViewController {
 
     func confirmClosingTab(_ id: UUID, confirmed: @escaping () -> Void) {
         guard let navigation = tabs[id]?.navigation else { confirmed(); return }
-        let viewer = navigation.viewControllers.compactMap { $0 as? ViewerContainerViewController }.last
-        guard let confirm = viewer?.confirmReplacement else { confirmed(); return }
-        let source = navigation.topViewController
-        confirm({ [weak self] in
+        navigation.confirmRemoving(navigation.viewControllers, prepareToPresent: { [weak self] in
             self?.shell?.selectTab(id)
-        }, { [weak self, weak navigation, weak source] in
-            guard let self, let navigation, let source,
-                  tabs[id]?.navigation === navigation,
-                  navigation.topViewController === source else { return }
-            // If a prompt displayed the editor, return to a settled overview
-            // before removing it. Clean tabs never leave the existing overview.
+        }) { [weak self, weak navigation] in
+            guard let self, let navigation, tabs[id]?.navigation === navigation else { return }
             showTabSwitcher()
             confirmed()
-        })
+        }
     }
 
     private func showConnecting() {
@@ -236,20 +307,21 @@ final class TabContainerViewController: UIViewController {
 
     private static func browsers(for tab: BrowserTab) -> [UIViewController] {
         tab.stack.enumerated().map { index, path in
-            let browser = FileBrowserViewController(
+            FileBrowserViewController(
                 directory: path,
                 select: index == tab.stack.count - 1 ? tab.selection : nil,
+                scrollPosition: tab.scrollPosition(for: path),
             )
-            browser.restoredScrollOffset = tab.offsets[path]
-            return browser
         }
     }
 
     /// One creation boundary, also usable by the Debug identity check without
     /// opening files. Existing tabs never invoke the factory again.
-    private func showTab(_ id: UUID, makeNavigation: () -> UINavigationController) {
+    private func showTab(_ id: UUID, makeNavigation: () -> TabNavigationController) {
         if installedTabID != id {
+            finishTransition()
             capturePreview()
+            if let old = navigation, old !== displayed { old.viewIfLoaded?.removeFromSuperview() }
         }
         if tabs[id] == nil {
             let navigation = makeNavigation()
@@ -262,52 +334,40 @@ final class TabContainerViewController: UIViewController {
         }
     }
 
-    /// A confirmed location jump intentionally replaces this tab's history:
-    /// the destination becomes the tab's only page, with nothing to go back
-    /// through the previous location. Back lazily opens the new path's parent;
-    /// its other ancestors remain available in the path bar.
-    func showRoot(_ path: String, select: String?) {
-        if let id = installedTabID, let navigation, store.tabs.contains(where: { $0.id == id }) {
-            // The tab on screen, made current by the jump: an action on this
-            // page is an action on its tab, whatever a tab still arriving
-            // from a menu has made current meanwhile.
-            store.select(id)
-            // A jump replaces the stack with no transition, so it has the
-            // same wait a push has: the new root gets the budget to put its
-            // first rows up, and a jump that overtakes this one wins. The
-            // store is written when the stack is, so the two never disagree
-            // about a jump that was called off.
-            jumpGeneration += 1
-            let generation = jumpGeneration
-            // The same stack `record` writes: the top directory's own chain.
-            var tab = BrowserTab(path: path)
-            tab.selection = select
-            let browsers = Self.browsers(for: tab)
-            let install = { [weak self, weak navigation] in
-                guard let self, let navigation else { return }
-                store.record(id, stack: [path], offsets: [:], selection: select)
-                tabs[id]?.preview = nil
-                navigation.setViewControllers(browsers, animated: false)
-            }
-            if let rootController = browsers.last, let root = rootController as? PreparableContent {
-                // Its bar first, as a push would: the view loads under the
-                // wait, and must load into the tab's chrome.
-                (navigation as? TabNavigationController)?.prepareContent(rootController)
-                Task { [weak self] in
-                    await root.prepare(within: FilaUI.preparationBudget)
-                    guard let self, generation == jumpGeneration, installedTabID == id else {
-                        FilaLog.verbose("jump to \(path) overtaken")
-                        return
-                    }
-                    install()
-                }
-            } else {
-                install()
-            }
-        } else {
-            store.record(store.currentID, stack: [path], offsets: [:], selection: select)
+    /// 按需预读目标目录，再确认并替换本次跳转开始时的导航栈。
+    func showRoot(_ path: String, select: String?, fromSidebar: Bool, installed: @escaping () -> Void) {
+        guard let id = installedTabID, let navigation, store.tabs.contains(where: { $0.id == id }) else {
+            store.record(store.currentID, stack: BrowserTab.chain(to: path), scrollPositions: [:], selection: select)
+            showCurrentTab()
+            installed()
+            return
         }
-        showCurrentTab()
+        store.select(id)
+        jumpGeneration += 1
+        let generation = jumpGeneration
+        let source = navigation.viewControllers
+        var tab = BrowserTab(path: path)
+        tab.selection = select
+        let browsers = Self.browsers(for: tab)
+        let isCurrent = { [weak self, weak navigation] in
+            guard let self, let navigation else { return false }
+            return generation == jumpGeneration && installedTabID == id
+                && navigation.viewControllers == source && !navigation.isTransitionPending
+        }
+        Task { [weak self, weak navigation] in
+            if let root = browsers.last as? FileBrowserViewController {
+                let budget = fromSidebar ? 1.0 / 30.0 : FilaUI.preparationBudget
+                await root.prepare(within: budget, coalescingInitialRows: !fromSidebar)
+            }
+            guard let self, let navigation, isCurrent() else { return }
+            navigation.confirmRemoving(source) {
+                guard isCurrent() else { return }
+                self.store.record(id, stack: [path], scrollPositions: [:], selection: select)
+                self.tabs[id]?.preview = nil
+                navigation.setViewControllers(browsers, animated: false)
+                installed()
+            }
+        }
     }
 
     /// Counts jumps, so one still waiting for its rows yields to a newer one.
@@ -318,16 +378,16 @@ final class TabContainerViewController: UIViewController {
         guard let id = installedTabID, let navigation else { return }
         let browsers = navigation.viewControllers.compactMap { $0 as? FileBrowserViewController }
         guard !browsers.isEmpty else { return }
-        var offsets: [String: Double] = [:]
+        var positions: [String: BrowserScrollPosition] = [:]
         for browser in browsers {
-            offsets[browser.directory] = browser.scrollOffset
+            positions[browser.directory] = browser.scrollPosition
         }
         let top = browsers.last
         let selection = (top?.isViewLoaded ?? false) ? top?.selectedPaths().first : nil
         store.record(
             id,
             stack: browsers.map(\.directory),
-            offsets: offsets,
+            scrollPositions: positions,
             selection: selection.map { URL(fileURLWithPath: $0).lastPathComponent },
         )
     }
@@ -337,12 +397,22 @@ final class TabContainerViewController: UIViewController {
         if overview(in: displayed) != nil {
             return
         }
-        captureCurrentTab()
         capturePreview()
-        let overview = UINavigationController(
-            rootViewController: TabSwitcherViewController(content: self, deferring: deferring),
-        )
-        display(overview)
+        installGridBehindPage()
+        switcher.prepare(deferring: deferring)
+        display(gridNavigation)
+    }
+
+    private func installGridBehindPage() {
+        guard installedTabID != nil, gridNavigation.parent == nil, let page = displayed?.viewIfLoaded, page.superview === view else { return }
+        addChild(gridNavigation)
+        gridNavigation.view.isHidden = true
+        view.insertSubview(gridNavigation.view, belowSubview: page)
+        gridNavigation.view.snp.makeConstraints { $0.edges.equalToSuperview() }
+        gridNavigation.didMove(toParent: self)
+        view.layoutIfNeeded()
+        gridNavigation.view.layoutIfNeeded()
+        switcher.view.layoutIfNeeded()
     }
 
     /// Whether the overview is what is on screen right now.
@@ -354,67 +424,26 @@ final class TabContainerViewController: UIViewController {
         overview(in: displayed)?.revealDeferred()
     }
 
-    func preview(for tab: BrowserTab) -> (title: String, image: UIImage?) {
+    func preview(for tab: BrowserTab) -> (title: String, snapshot: TabPageSnapshot?) {
         let content = tabs[tab.id]
         let top = content?.navigation.topViewController
         return (top?.navigationItem.title ?? top?.title ?? tab.title, content?.preview)
     }
 
     private func capturePreview() {
-        guard settled, transition == nil, let id = installedTabID, let navigation, displayed === navigation,
-              let surface = navigation.topViewController?.viewIfLoaded, surface.window != nil else { return }
-        // The capture is cropped to the card thumbnail's aspect, so what a
-        // card shows of this page under `.scaleAspectFill` is the whole image
-        // — the zoom can land on the same pixels in any geometry.
-        let full = surface.bounds.inset(by: surface.safeAreaInsets)
-        guard full.width > 0, full.height > 0 else { return }
-        let bounds = TabSwitcherViewController.thumbnailRegion(
-            in: full,
-            direction: surface.effectiveUserInterfaceLayoutDirection,
-        )
-        // Drawn at about the widest card's size and the screen's density,
-        // capped at 2x: sixteen tabs of 3x pages would hold tens of megabytes
-        // of pictures.
-        let scale = min(1, TabSwitcherViewController.thumbnailRenderWidth / bounds.width)
-        let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = min(surface.traitCollection.displayScale, 2)
-        format.opaque = true
-        // The whole page, scaled and offset so that `bounds` fills the image:
-        // the translate-then-scale on the rect, the way a thumbnail capture
-        // spells it, rather than on the context.
-        let target = surface.bounds.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
-            .applying(CGAffineTransform(scaleX: scale, y: scale))
-        var drewContent = false
-        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
-            UIColor.systemBackground.resolvedColor(with: surface.traitCollection).setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-            // Take the frame already on screen. The render server refuses when
-            // it has none to hand back, which left every card on its folder
-            // placeholder on an iOS 16 phone (#31). Then force a render of the
-            // page as it stands, at the cost of one synchronous commit.
-            drewContent = surface.drawHierarchy(in: target, afterScreenUpdates: false)
-            if !drewContent {
-                drewContent = surface.drawHierarchy(in: target, afterScreenUpdates: true)
-                FilaLog.info("tab preview: on-screen frame refused, forced render \(drewContent ? "drawn" : "refused")")
-            }
-        }
-        if drewContent {
-            tabs[id]?.preview = image
-        }
+        guard appearance == .visible, transition == nil, let id = installedTabID, let navigation,
+              displayed === navigation, navigation.viewIfLoaded?.window != nil else { return }
+        tabs[id]?.preview = TabPageSnapshot(navigation: navigation)
     }
 
     private func display(_ next: UIViewController) {
+        finishTransition()
         guard displayed !== next else { return }
         loadViewIfNeeded()
-        finishTransition()
         let previous = displayed
         previous?.viewIfLoaded?.endEditing(true)
-        let animate = prepareTransition(from: previous, to: next)
         let added = next.parent == nil
-        if added {
-            addChild(next)
-        }
+        if added { addChild(next) }
         // A child can be installed during the parent's first layout, between
         // will/didAppear. Finish the old child's transition before replacing it
         // and let didAppear complete the new child's matching begin.
@@ -430,11 +459,15 @@ final class TabContainerViewController: UIViewController {
             previous?.beginAppearanceTransition(false, animated: false)
             next.beginAppearanceTransition(true, animated: false)
         }
-        previous?.viewIfLoaded?.removeFromSuperview()
-        view.addSubview(next.view)
-        next.view.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
+        if next.view.superview !== view {
+            if let outgoing = previous?.viewIfLoaded, outgoing.superview === view {
+                view.insertSubview(next.view, belowSubview: outgoing)
+            } else {
+                view.addSubview(next.view)
+            }
+            next.view.snp.makeConstraints { $0.edges.equalToSuperview() }
         }
+        next.view.isHidden = false
         displayed = next
         refreshSidebarButton()
         if added {
@@ -446,15 +479,30 @@ final class TabContainerViewController: UIViewController {
                 next.endAppearanceTransition()
             }
         }
-        // An overview is disposable; inactive tab navigation stays parented so
-        // disappearing does not mean the terminal or editor was closed.
-        if let previous, !tabs.values.contains(where: { $0.navigation === previous }) {
-            previous.willMove(toParent: nil)
-            previous.removeFromParent()
+        guard let previous else { return }
+        animateOverview(from: previous, to: next) { [weak self] reversed in
+            guard let self else { return }
+            let outgoing = reversed ? next : previous
+            if reversed {
+                if appearance == .visible {
+                    next.beginAppearanceTransition(false, animated: false)
+                    previous.beginAppearanceTransition(true, animated: false)
+                    next.endAppearanceTransition()
+                    previous.endAppearanceTransition()
+                }
+                displayed = previous
+                refreshSidebarButton()
+            }
+            if overview(in: outgoing) != nil || (isShowingOverview && outgoing === navigation) {
+                outgoing.view.isHidden = true
+            } else {
+                let removeChild = outgoing.parent === self && !tabs.values.contains { $0.navigation === outgoing }
+                if removeChild { outgoing.willMove(toParent: nil) }
+                outgoing.viewIfLoaded?.removeFromSuperview()
+                if removeChild { outgoing.removeFromParent() }
+            }
+            if isShowingOverview { captureCurrentTab() }
         }
-        settled = false
-        DispatchQueue.main.async { [weak self] in self?.settled = true }
-        animate?()
     }
 
     // MARK: - Overview transition
@@ -463,124 +511,30 @@ final class TabContainerViewController: UIViewController {
         (controller as? UINavigationController)?.viewControllers.first as? TabSwitcherViewController
     }
 
-    /// Measures and snapshots before `display` swaps the children, and returns
-    /// the animation to start after it; nil is the plain cut. Only a tab and the
-    /// overview zoom into each other, and only when the outgoing view is on
-    /// screen. The swap itself is unchanged: appearance callbacks, the sidebar
-    /// button and parenting all happen synchronously, and the overlays here
-    /// are cosmetic — a snapshot of whichever side is leaving and a mask on
-    /// whichever page is live.
-    private func prepareTransition(from previous: UIViewController?, to next: UIViewController) -> (() -> Void)? {
-        let opening = overview(in: next), closing = overview(in: previous)
-        guard (opening == nil) != (closing == nil), settled, appearance == .visible,
-              let id = installedTabID, let outgoing = previous?.viewIfLoaded, outgoing.window != nil,
-              let snapshot = outgoing.snapshotView(afterScreenUpdates: false) else { return nil }
-        if UIAccessibility.isReduceMotionEnabled {
-            return { self.crossfade(snapshot) }
+    private func animateOverview(
+        from previous: UIViewController, to next: UIViewController, completion: @escaping (Bool) -> Void,
+    ) {
+        let opening = overview(in: next) != nil
+        guard opening != (overview(in: previous) != nil), appearance == .visible, view.window != nil else {
+            completion(false)
+            return
         }
-        if let closing {
-            // The grid is measured as it was drawn: a card scrolled into view
-            // now would be missing from the snapshot, so it crossfades instead.
-            guard let card = closing.cardFrame(for: id, in: view, scrollingIntoView: false) else {
-                return { self.crossfade(snapshot) }
-            }
-            return { [self] in
-                view.layoutIfNeeded()
-                snapshot.frame = view.bounds
-                view.insertSubview(snapshot, belowSubview: next.view)
-                zoom(page: next.view, content: contentRect(of: next), backdrop: snapshot, card: card, expanding: true)
-            }
-        }
-        let content = contentRect(of: previous)
-        return { [self] in
-            view.layoutIfNeeded()
-            guard let card = opening?.cardFrame(for: id, in: view, scrollingIntoView: true)
-            else { return crossfade(snapshot) }
-            snapshot.frame = view.bounds
-            view.addSubview(snapshot)
-            zoom(page: snapshot, content: content, backdrop: next.view, card: card, expanding: false)
-        }
-    }
-
-    /// The part of a tab's page that its card thumbnail shows — the top
-    /// screen's view cropped to the thumbnail's aspect, which is what
-    /// `capturePreview` draws — in the container's coordinates.
-    private func contentRect(of controller: UIViewController?) -> CGRect {
-        guard let page = (controller as? UINavigationController)?.topViewController?.viewIfLoaded
-        else { return view.bounds }
-        let full = page.convert(page.bounds.inset(by: page.safeAreaInsets), to: view)
-        return TabSwitcherViewController.thumbnailRegion(
-            in: full,
-            direction: page.effectiveUserInterfaceLayoutDirection,
-        )
-    }
-
-    /// Scales `page` so that its `content` region lands exactly on `card` —
-    /// the thumbnail's frame — masked to that region with the card's bottom
-    /// corners, so the bar above the content is cropped away as the page
-    /// shrinks and the card's own header takes its place; `backdrop` (the
-    /// grid, live or snapshotted) fades on the other side. The page and the
-    /// thumbnail coincide at the card end, which is what keeps the final
-    /// crossfade from jumping.
-    private func zoom(page: UIView, content: CGRect, backdrop: UIView, card: CGRect, expanding: Bool) {
-        let bounds = view.bounds
-        let scale = card.width / content.width
-        // A transform scales about the page's centre, so where the content
-        // origin ends up after scaling is what the translation corrects for.
-        let shrunk = CGAffineTransform(
-            translationX: card.minX - (bounds.midX + (content.minX - bounds.midX) * scale),
-            y: card.minY - (bounds.midY + (content.minY - bounds.midY) * scale),
-        ).scaledBy(x: scale, y: scale)
-        let receded = CGAffineTransform(scaleX: 1.06, y: 1.06)
-        let cardMask = CGRect(x: content.minX, y: content.minY, width: content.width, height: card.height / scale)
-        let radius = TabSwitcherViewController.cardCornerRadius / scale
-        let mask = UIView(frame: expanding ? cardMask : bounds)
-        mask.backgroundColor = .black
-        mask.layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-        mask.layer.cornerRadius = expanding ? radius : 0
-        page.mask = mask
-        page.transform = expanding ? shrunk : .identity
-        page.alpha = expanding ? 0 : 1
-        backdrop.alpha = expanding ? 1 : 0
-        // Opening: the grid only fades in. Scaling it too would move the card
-        // under the shrinking page and the two would not meet.
-        backdrop.transform = .identity
-        let animator = UIViewPropertyAnimator(duration: 0.4, dampingRatio: 0.85) {
-            mask.frame = expanding ? bounds : cardMask
-            mask.layer.cornerRadius = expanding ? 0 : radius
-            page.transform = expanding ? .identity : shrunk
-            backdrop.alpha = expanding ? 0 : 1
-            backdrop.transform = expanding ? receded : .identity
-        }
-        // The page's bar and the card's header never line up; a short fade at
-        // the card end of the zoom hides the seam.
-        if expanding {
-            UIView.animate(withDuration: 0.12) { page.alpha = 1 }
+        let navigation = (opening ? previous : next) as? UINavigationController
+        view.layoutIfNeeded()
+        view.bringSubviewToFront(gridNavigation.view)
+        let animator: UIViewPropertyAnimator
+        if !UIAccessibility.isReduceMotionEnabled, let id = installedTabID, let navigation,
+           let zoom = switcher.zoom(id: id, navigation: navigation, in: view, opening: opening) {
+            animator = zoom
         } else {
-            animator.addAnimations({ page.alpha = 0 }, delayFactor: 0.7)
+            animator = UIViewPropertyAnimator(duration: 0.18, curve: .easeInOut)
+            view.bringSubviewToFront(previous.view)
+            animator.addAnimations { previous.view.alpha = 0 }
+            animator.addCompletion { _ in previous.view.alpha = 1 }
         }
-        animator.addCompletion { _ in
-            page.mask = nil
-            page.transform = .identity
-            page.alpha = 1
-            backdrop.alpha = 1
-            backdrop.transform = .identity
-        }
-        start(animator, removing: expanding ? backdrop : page)
-    }
-
-    private func crossfade(_ snapshot: UIView) {
-        snapshot.frame = view.bounds
-        view.addSubview(snapshot)
-        start(UIViewPropertyAnimator(duration: 0.25, curve: .easeInOut) { snapshot.alpha = 0 }, removing: snapshot)
-    }
-
-    private func start(_ animator: UIViewPropertyAnimator, removing overlay: UIView) {
-        view.isUserInteractionEnabled = false
-        animator.addCompletion { [weak self] _ in
-            overlay.removeFromSuperview()
+        animator.addCompletion { [weak self] position in
             self?.transition = nil
-            self?.view.isUserInteractionEnabled = true
+            completion(position == .start)
         }
         transition = animator
         animator.startAnimation()
@@ -592,7 +546,7 @@ final class TabContainerViewController: UIViewController {
     private func finishTransition() {
         guard let transition, transition.state == .active else { return }
         transition.stopAnimation(false)
-        transition.finishAnimation(at: .end)
+        transition.finishAnimation(at: transition.isReversed ? .start : .end)
     }
 }
 
@@ -603,7 +557,6 @@ extension TabContainerViewController: UINavigationControllerDelegate {
         animated: Bool,
     ) {
         owner?.configureSidebarButton(for: viewController)
-        navigation.setNavigationBarHidden(false, animated: animated)
         navigation.setToolbarHidden(viewController.toolbarItems?.isEmpty != false, animated: animated)
     }
 
@@ -612,10 +565,12 @@ extension TabContainerViewController: UINavigationControllerDelegate {
         didShow viewController: UIViewController,
         animated _: Bool,
     ) {
+        navigation.setToolbarHidden(viewController.toolbarItems?.isEmpty != false, animated: false)
         guard navigation === self.navigation else { return }
         // A cancelled interactive pop never reaches willShow for the controller
         // that stays; give it the sidebar toggle back here.
         owner?.configureSidebarButton(for: viewController)
+        owner?.setNeedsStatusBarAppearanceUpdate()
         captureCurrentTab()
     }
 }

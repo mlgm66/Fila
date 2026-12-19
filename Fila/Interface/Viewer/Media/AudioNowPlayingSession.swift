@@ -27,7 +27,7 @@ final class AudioNowPlayingSession {
     /// the meantime clears it, and the late activation then plays nothing.
     private var pendingResume: UUID?
 
-    init(player: AVPlayer, asset: AVAsset, fileName: String) {
+    init(player: AVPlayer, asset: AVAsset, fileName: String, metadataLoaded: @escaping (AudioMetadata, UIImage?) -> Void) {
         self.player = player
         info = [
             MPMediaItemPropertyTitle: fileName,
@@ -71,7 +71,8 @@ final class AudioNowPlayingSession {
         metadataTask = Task { [weak self] in
             let metadata = await AudioMetadata.load(from: asset)
             guard !Task.isCancelled, let self else { return }
-            apply(metadata)
+            let cover = apply(metadata)
+            metadataLoaded(metadata, cover)
             publish()
         }
     }
@@ -90,6 +91,8 @@ final class AudioNowPlayingSession {
         Self.release(id, deactivateAudio: true)
     }
 
+    var ownsPlayback: Bool { Self.ownerID == id }
+
     private func pause() {
         pendingResume = nil
         player.pause()
@@ -104,7 +107,9 @@ final class AudioNowPlayingSession {
         }
         if videoController !== controller {
             videoController?.updatesNowPlayingInfoCenter = false
-            videoController?.player?.pause()
+            if videoController?.player !== controller.player {
+                videoController?.player?.pause()
+            }
         }
         videoController = controller
         controller.updatesNowPlayingInfoCenter = true
@@ -171,7 +176,7 @@ final class AudioNowPlayingSession {
         publish()
     }
 
-    private func apply(_ metadata: AudioMetadata) {
+    private func apply(_ metadata: AudioMetadata) -> UIImage? {
         let strings: [(String, String?)] = [
             (MPMediaItemPropertyTitle, metadata.title), (MPMediaItemPropertyArtist, metadata.artist),
             (MPMediaItemPropertyAlbumTitle, metadata.album), (MPMediaItemPropertyAlbumArtist, metadata.albumArtist),
@@ -202,7 +207,9 @@ final class AudioNowPlayingSession {
         {
             let artwork = UIImage(cgImage: image)
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+            return artwork
         }
+        return nil
     }
 
     private var duration: Double? {

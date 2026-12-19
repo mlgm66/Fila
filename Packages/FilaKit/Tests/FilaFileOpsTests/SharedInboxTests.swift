@@ -15,7 +15,7 @@ struct SharedInboxTests {
         try Data("second".utf8).write(to: source)
         try SharedInbox.save(source, suggestedName: "example.txt", in: inbox)
         #expect(try String(contentsOf: inbox.appendingPathComponent("example.txt"), encoding: .utf8) == "first")
-        #expect(try String(contentsOf: inbox.appendingPathComponent("example (1).txt"), encoding: .utf8) == "second")
+        #expect(try String(contentsOf: inbox.appendingPathComponent("example(1).txt"), encoding: .utf8) == "second")
         #expect(try String(contentsOf: source, encoding: .utf8) == "second")
         #expect(throws: (any Error).self) { try SharedInbox.save(source, suggestedName: "../escape", in: inbox) }
     }

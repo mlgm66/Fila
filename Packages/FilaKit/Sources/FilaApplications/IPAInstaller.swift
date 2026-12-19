@@ -25,22 +25,6 @@ import ObjectiveC
     )
 }
 
-/// Installs an `.ipa` for the file menu's Install… action using the runtime chain
-/// the platform needs, never a
-/// build flag: iOS 15 installs through `LSApplicationWorkspace`; iOS 16+ stubs
-/// that selector (`NSOSStatusErrorDomain -4`, "Use InstallCoordination") so the
-/// call routes through `IXAppInstallCoordinator` instead. `install` tries the
-/// coordinator first and falls back to the workspace, so one code path covers
-/// every version Fila supports.
-///
-/// **Verified 2026-09-05 on iOS 26.6.1 (Dopamine rootless, no AppSync):** the
-/// coordinator is reachable once the process carries
-/// `com.apple.private.InstallCoordination.allowed` (the deb does), its lookup
-/// and uninstall work, but the package must clear `installd`'s own
-/// code-signature trust — an unsigned/ad-hoc/`custom_trust` bundle fails with
-/// `MIInstallerErrorDomain Code=13 (0xe800801c)` and leaves a placeholder. That
-/// trust check is exactly what AppSync Unified removes. Nothing here returns a
-/// success it did not earn. See `Documentation/Roadmap.md` → IPA installation.
 enum IPAInstaller {
     /// What a package install attempt did. `unsupported` is not a failure: it is
     /// the environment saying "no install API is usable here", which callers

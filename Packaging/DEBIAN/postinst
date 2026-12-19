@@ -24,7 +24,7 @@ find_tool() {
 # can then make nothing beside it. A level that exists is left as it is, and
 # a symlink is never followed: mobile could plant one to have root hand it
 # some other directory.
-app_data=/var/mobile/Documents/wiki.qaq.fila
+app_data=/var/mobile/Documents/com.mlgm.fila
 mobile_dir() {
     if [ -L "$1" ]; then
         return 1

@@ -37,6 +37,20 @@ struct DirectoryListingTests {
     }
 
     @Test
+    func `Paged listings distinguish empty folders, populated folders and links`() throws {
+        scratch.directory("empty")
+        scratch.directory("filled")
+        scratch.file("filled/zero-bytes")
+        scratch.link("link", to: scratch.path("filled"))
+        let page = try ListingRegistry().page(directory: scratch.root, cursor: 0)
+        let items = Dictionary(uniqueKeysWithValues: page.entries.map { ($0.name, $0) })
+        #expect(items["empty"]?.directoryEntryCount == 0)
+        #expect(items["filled"]?.directoryEntryCount == 1)
+        #expect(items["link"]?.directoryEntryCount == nil)
+        #expect(try FileOperations(bootstrapRoot: scratch.root).details(of: scratch.path("filled")).node.directoryEntryCount == 1)
+    }
+
+    @Test
     func `A symlink reports its target and what is there`() throws {
         scratch.file("target")
         scratch.directory("folder")

@@ -18,7 +18,7 @@ import UIKit
 /// Both use the same path guard and atomic publication, and no archive bytes
 /// enter the daemon. Member indices retain the original archive order even
 /// when a root-directory marker is hidden from the list.
-final class ArchiveBrowserViewController: TabContentViewController {
+final class ArchiveBrowserViewController: TabContentViewController, PreviewPreparing {
     private let title_: String
     /// What an `.extract` job reads: the file itself, or the staged member of
     /// a nested archive.
@@ -36,7 +36,7 @@ final class ArchiveBrowserViewController: TabContentViewController {
     /// Set only for a nested archive: the member pulled out into the app's own
     /// container, removed once this screen, its folders and any extraction
     /// from it have all gone.
-    private let staged: StagedArchive?
+    private let staged: StagedViewerFile?
 
     /// One listed member, and the identity the snapshot sorts on.
     ///
@@ -57,13 +57,10 @@ final class ArchiveBrowserViewController: TabContentViewController {
 
     private let directory: String
     private var members: [Row]?
-    /// Virtual folders still act on their archive file. A separately staged
-    /// nested archive has no such owner and must not act on the outer file.
-    private weak var fileActionsOwner: ViewerContainerViewController?
-
+    let opening = PreviewOpening()
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, Item>!
-    private let progress = StagingView()
+    private var isStaging = false
     /// The one archive pass in flight, if any.
     ///
     /// Every one of them is `Task.detached`, because libarchive's calls block
@@ -79,17 +76,18 @@ final class ArchiveBrowserViewController: TabContentViewController {
         return item
     }()
 
-    /// `file` is the descriptor the container opened to detect the format with.
-    /// It stays the container's; see `openArchive`.
-    convenience init(details: FileDetails, file _: DescriptorFile, link: any LocalFileAccess) {
+    convenience init(details: FileDetails, link: any LocalFileAccess, snapshot: StagedViewerFile?) {
         let path = details.path
         self.init(
             title: (path as NSString).lastPathComponent,
             archivePath: path,
             link: link,
-            destinationHint: (path as NSString).deletingLastPathComponent,
-            staged: nil,
-            openArchive: { try await link.open(path, flags: O_RDONLY) },
+            destinationHint: snapshot == nil ? (path as NSString).deletingLastPathComponent : FileSession.shared.local.rootPath,
+            staged: snapshot,
+            openArchive: {
+                defer { withExtendedLifetime(snapshot) {} }
+                return try await link.open(path, flags: O_RDONLY)
+            },
         )
     }
 
@@ -98,10 +96,9 @@ final class ArchiveBrowserViewController: TabContentViewController {
         archivePath: String,
         link: any LocalFileAccess,
         destinationHint: String,
-        staged: StagedArchive?,
+        staged: StagedViewerFile?,
         directory: String = "",
         members: [Row]? = nil,
-        fileActionsOwner: ViewerContainerViewController? = nil,
         openArchive: @escaping @Sendable () async throws -> Int32,
     ) {
         title_ = title
@@ -112,7 +109,6 @@ final class ArchiveBrowserViewController: TabContentViewController {
         self.openArchive = openArchive
         self.directory = directory
         self.members = members
-        self.fileActionsOwner = fileActionsOwner
         super.init(nibName: nil, bundle: nil)
         self.title = directory.isEmpty ? title : String(directory.split(separator: "/").last ?? "")
         refreshActions()
@@ -200,20 +196,19 @@ final class ArchiveBrowserViewController: TabContentViewController {
             collection.dequeueConfiguredReusableSupplementary(using: footer, for: indexPath)
         }
 
-        progress.isHidden = true
-        view.addSubview(progress)
-        progress.snp.makeConstraints { make in
-            make.leading.trailing.equalTo(view.readableContentGuide)
-            make.centerY.equalToSuperview()
-        }
-
         refreshActions()
         if members != nil {
             rebuild()
+            opening.finish()
         } else {
-            collectionView.showStatus(.loading(String(localized: "Opening…")))
+            collectionView.backgroundView = opening.indicator
             load()
         }
+    }
+
+    override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        if parent is ViewerContainerViewController, isViewLoaded { refreshActions() }
     }
 
     override func setEditing(_ editing: Bool, animated: Bool) {
@@ -229,7 +224,7 @@ final class ArchiveBrowserViewController: TabContentViewController {
 
     private func refreshActions() {
         let hasMembers = (members ?? []).contains { !$0.entry.isRootDirectory && !$0.entry.isFinderMetadata }
-        let canSelect = hasMembers && (!isViewLoaded || progress.isHidden)
+        let canSelect = hasMembers && !isStaging
         let canExtract = canSelect && (!isEditing || !(collectionView.indexPathsForSelectedItems ?? []).isEmpty)
         let select = UIAction(
             title: isEditing ? String(localized: "Done") : String(localized: "Select"),
@@ -260,17 +255,13 @@ final class ArchiveBrowserViewController: TabContentViewController {
             guard let self else { return }
             self.extract(chosenRows, choosingDestination: true)
         }
+        let actions = staged == nil ? [select, extract, extractTo] : [select, extractTo]
         if let container = parent as? ViewerContainerViewController {
             trailingNavigationItems = []
-            fileActionsOwner = container
-            container.childMenuElements = [select, extract, extractTo]
+            container.childMenuElements = actions
             container.refreshBarItems()
         } else {
-            menuItem.menu = UIMenu(
-                children: FilaMenu.groups([select, extract, extractTo])
-                    + (fileActionsOwner?.fileMenuElements(presenting: self) ?? [])
-                    + [settingsMenuElement],
-            )
+            menuItem.menu = UIMenu(children: FilaMenu.groups(actions))
             trailingNavigationItems = [menuItem]
         }
     }
@@ -302,6 +293,7 @@ final class ArchiveBrowserViewController: TabContentViewController {
         snapshot.appendSections([0])
         snapshot.appendItems(items)
         dataSource.apply(snapshot, animatingDifferences: false)
+        collectionView.backgroundView = nil
         collectionView.showStatus(
             items.isEmpty ? .message(symbol: "archivebox", title: String(localized: "No Items")) : nil,
         )
@@ -334,7 +326,7 @@ final class ArchiveBrowserViewController: TabContentViewController {
     }
 
     private func load() {
-        let openArchive = openArchive
+        let openArchive: @Sendable () async throws -> Int32 = self.openArchive
         let name = title_
         work?.cancel()
         work = Task.detached { [weak self] in
@@ -359,6 +351,7 @@ final class ArchiveBrowserViewController: TabContentViewController {
     }
 
     private func show(_ result: Result<[ArchiveEntry], Error>) {
+        defer { opening.finish() }
         switch result {
         case let .success(entries):
             FilaLog.info("archive \(title_) listed: \(entries.count) member(s)")
@@ -405,7 +398,7 @@ final class ArchiveBrowserViewController: TabContentViewController {
     private func extract(_ rows: [Row], choosingDestination: Bool = false) {
         let rows = rows.filter { !$0.entry.isRootDirectory && !$0.entry.isFinderMetadata }
         guard !rows.isEmpty else { return }
-        guard choosingDestination else { return extract(rows, into: destinationHint) }
+        guard choosingDestination || staged != nil else { return extract(rows, into: destinationHint) }
         let form = SaveDestinationViewController(
             directory: URL(fileURLWithPath: destinationHint, isDirectory: true),
             message: String(
@@ -440,10 +433,11 @@ extension ArchiveBrowserViewController: UICollectionViewDelegate {
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         guard !isEditing else { return refreshActions() }
         collectionView.deselectItem(at: indexPath, animated: true)
+        guard !isStaging else { return }
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
         switch item {
         case let .directory(path):
-            pushDetail(ArchiveBrowserViewController(
+            let browser = ArchiveBrowserViewController(
                 title: title_,
                 archivePath: archivePath,
                 link: link,
@@ -452,9 +446,9 @@ extension ArchiveBrowserViewController: UICollectionViewDelegate {
                 staged: staged,
                 directory: path,
                 members: members,
-                fileActionsOwner: fileActionsOwner,
                 openArchive: openArchive,
-            ))
+            )
+            navigationController?.pushViewController(browser, animated: true)
         case let .member(row):
             if Self.isNested(row.entry) {
                 descend(into: row)
@@ -474,7 +468,7 @@ extension ArchiveBrowserViewController: UICollectionViewDelegate {
         contextMenuConfigurationForItemAt indexPath: IndexPath,
         point _: CGPoint,
     ) -> UIContextMenuConfiguration? {
-        guard let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        guard !isStaging, let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             guard let self else { return nil }
             var actions = [
@@ -505,97 +499,86 @@ extension ArchiveBrowserViewController: UICollectionViewDelegate {
     /// accessory: `control.tar.gz` and `data.tar.xz` inside a `.deb`, a `.zip`
     /// inside a `.zip`.
     private static func isNested(_ entry: ArchiveEntry) -> Bool {
-        entry.kind == .regular && FileFormat.detect(head: Data(), name: entry.name) == .archive
+        guard entry.kind == .regular else { return false }
+        return (AppPreferences.shared.associatedFormat(for: entry.name) ?? FileFormat.detect(name: entry.name)) == .archive
     }
 
     /// A `.deb` is an `ar` holding a compressed tar, and the thing anyone wants
     /// out of one is a layer down. The child owns the staged directory.
     private func descend(into row: Row) {
-        stage(row) { [self] staged in
-            pushDetail(ArchiveBrowserViewController(
+        stage(row) { [weak self] staged in
+            guard let self else { return }
+            let browser = ArchiveBrowserViewController(
                 title: row.entry.name,
-                archivePath: staged.path,
+                archivePath: staged.file.path,
                 link: link,
                 destinationHint: destinationHint,
-                staged: StagedArchive(file: staged),
+                staged: staged,
                 openArchive: {
-                    let descriptor = open(staged.path, O_RDONLY)
+                    let descriptor = open(staged.file.path, O_RDONLY)
                     guard descriptor >= 0 else { throw ViewerFailure.readFailed(errno) }
                     return descriptor
                 },
-            ))
+            )
+            navigationController?.pushViewController(browser, animated: true)
         }
     }
 
-    /// The member in the app's own viewer, the way a snapshot of a remote file
-    /// is shown; the viewer's going removes the staged directory.
     private func preview(_ row: Row) {
-        stage(row) { [self] staged in
-            let directory = staged.deletingLastPathComponent()
-            guard let shell = BackendScreens.shell else {
-                try? FileManager.default.removeItem(at: directory)
-                return
-            }
-            // From the screen the stack holds — the viewer container around
-            // this browser, or this browser pushed a layer down — or an open
-            // that pushed nothing is taken for the viewer it opened.
-            shell.preview(staged, title: row.entry.name, from: navigationController?.topViewController ?? self) {
-                try? FileManager.default.removeItem(at: directory)
-            }
+        stage(row) { [weak self] staged in
+            guard let self else { return }
+            BackendScreens.shell?.preview(staged, from: navigationController?.topViewController ?? self)
         }
     }
 
-    /// Pulls one member out into a fresh directory in the app's workspace,
-    /// under the name the archive gives it so a viewer detects it as it would
-    /// on disk, then hands it to `use`, which owns the directory from then on.
-    /// Staged rather than held in memory — it can be a hundred megabytes — and
-    /// nothing is handed over once this screen is no longer on top.
-    private func stage(_ row: Row, password: String? = nil, then use: @escaping @MainActor (URL) -> Void) {
+    /// 解出单个成员，原列表保留到预览准备完成。
+    private func stage(_ row: Row, password: String? = nil, then use: @escaping @MainActor (StagedViewerFile) -> Void) {
+        guard !isStaging else { return }
         if row.entry.isEncrypted, password == nil {
             return fileActions.promptArchivePassword { [weak self] password in
                 self?.stage(row, password: password, then: use)
             }
         }
-        collectionView.isHidden = true
-        progress.isHidden = false
-        progress.showStatus(String(localized: "Opening…"))
+        isStaging = true
         refreshActions()
-        let openArchive = openArchive
+        let openArchive: @Sendable () async throws -> Int32 = self.openArchive
+        let presenter = parent as? ViewerContainerViewController ?? self
         let name = title_
-        work?.cancel()
-        work = Task.detached { [weak self] in
+        work = Task { [weak self, weak presenter] in
+            defer {
+                self?.isStaging = false
+                self?.refreshActions()
+            }
+            guard let presenter else { return }
             do {
-                let staging = try await FileSession.shared.makeTemporaryDirectory()
-                var handedOff = false
-                defer {
-                    if !handedOff {
-                        try? FileManager.default.removeItem(at: staging)
+                let staged = try await ProgressCard.run(
+                    title: String(localized: "Opening…"), message: row.entry.name, cancellable: true, from: presenter,
+                ) { _ in
+                    let worker = Task.detached(priority: .userInitiated) {
+                        let directory = try await FileSession.shared.makeTemporaryDirectory()
+                        do {
+                            let file = try await Self.write(row, from: openArchive, archiveName: name, password: password, into: directory)
+                            return StagedViewerFile(file: file)
+                        } catch {
+                            try? FileManager.default.removeItem(at: directory)
+                            throw error
+                        }
+                    }
+                    return try await withTaskCancellationHandler {
+                        try await worker.value
+                    } onCancel: {
+                        worker.cancel()
                     }
                 }
-                let staged = try await Self.write(row, from: openArchive, archiveName: name, password: password, into: staging)
-                guard !Task.isCancelled else { return }
-                handedOff = await MainActor.run { [weak self] () -> Bool in
-                    guard let self else { return false }
-                    endStaging()
-                    guard let navigation = navigationController,
-                          navigation.topViewController === self || navigation.topViewController === parent else { return false }
-                    use(staged)
-                    return true
-                }
+                guard let self, !Task.isCancelled, navigationController?.topViewController === presenter else { return }
+                use(staged)
+            } catch is CancellationError {
+                return
             } catch {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    self?.endStaging()
-                    self?.report(error)
-                }
+                guard let self, navigationController?.topViewController === presenter else { return }
+                report(error)
             }
         }
-    }
-
-    private func endStaging() {
-        progress.isHidden = true
-        collectionView.isHidden = false
-        refreshActions()
     }
 
     /// Walks to the member by its position — never its name, see `Row` — and

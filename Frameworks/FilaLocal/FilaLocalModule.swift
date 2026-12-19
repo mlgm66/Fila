@@ -33,8 +33,8 @@ public final class FilaLocalModule: NSObject, BackendModule {
                 }
                 // The container root is a different namespace from the full
                 // root's, with its own record.
-                let container = UserDefaultsStorage<LocalFilePreferences>(
-                    defaults: host.defaults, key: "wiki.qaq.fila.local.container",
+                let container = LocalPreferencesDefaults(
+                    defaults: host.defaults, containerKey: "wiki.qaq.fila.local.container",
                 )
                 return [SandboxedLocalFileBackend(storage: container, environment: environment)]
             }

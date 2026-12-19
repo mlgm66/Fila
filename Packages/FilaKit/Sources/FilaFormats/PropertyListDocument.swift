@@ -48,7 +48,7 @@ public indirect enum PropertyListValue: Sendable, Hashable {
         case let value as [String: Any]:
             self = try .dictionary(value.mapValues(PropertyListValue.init(propertyList:)))
         default:
-            throw FormatFailure.unsupported("it contains a value a property list cannot hold")
+            throw FormatFailure.unsupported(.invalidPropertyListValue)
         }
     }
 
@@ -165,19 +165,11 @@ public extension PropertyListValue {
     }
 }
 
-/// A property list read from a descriptor, and written back in either format.
-///
-/// Both directions matter on a jailbroken device: a launchd job ships as binary
-/// and is unreadable in a text editor, so the app converts it to XML to show
-/// it; the same job has to go back as binary if that is how it arrived, because
-/// `launchctl` reads either but the next tool along may not.
+/// 可保留原格式的属性列表文档。
 public struct PropertyListDocument: Sendable, Hashable {
     public enum Format: Sendable, Hashable {
         case binary
         case xml
-        /// The old NeXT text format — what a `.strings` file is.
-        /// `PropertyListSerialization` reads it and cannot write it, so saving
-        /// one is an explicit choice of binary or XML by the caller.
         case openStep
     }
 
@@ -186,6 +178,7 @@ public struct PropertyListDocument: Sendable, Hashable {
     public var format: Format
 
     public var root: PropertyListValue
+    private var openStep: OpenStepPropertyList?
 
     /// The one reader in this module that allocates by file size, because
     /// `PropertyListSerialization` has no streaming parser and needs the whole
@@ -211,6 +204,9 @@ public struct PropertyListDocument: Sendable, Hashable {
         case .openStep: .openStep
         default: .xml
         }
+        if format == .openStep {
+            openStep = OpenStepPropertyList(data: data, isDictionary: object is [String: Any])
+        }
     }
 
     public init(root: PropertyListValue, format: Format = .xml) {
@@ -218,26 +214,22 @@ public struct PropertyListDocument: Sendable, Hashable {
         self.format = format
     }
 
-    /// Bytes ready for an atomic replace. Note that this is where a `.strings`
-    /// file stops being one: OpenStep cannot be written, so the caller has to
-    /// pick, and the pick changes the file's shape.
     public func serialized(as format: Format) throws -> Data {
-        guard format != .openStep else {
-            throw FormatFailure.unsupported("OpenStep property lists can be read but not written")
-        }
         // Written as anything else, the value would change type or number.
         guard !root.containsUnrepresentable else {
-            throw FormatFailure.unsupported(
-                String(localized: "an integer outside the signed 64-bit range", bundle: .module),
-            )
+            throw FormatFailure.unsupported(.integerOutOfRange)
         }
-        let serializationFormat: PropertyListSerialization.PropertyListFormat = format == .binary ? .binary : .xml
+        let serializationFormat: PropertyListSerialization.PropertyListFormat = switch format {
+        case .binary: .binary
+        case .xml: .xml
+        case .openStep: .openStep
+        }
         do {
-            return try PropertyListBudget.serialize(root.propertyListObject, format: serializationFormat)
+            return try PropertyListBudget.serialize(root.propertyListObject, format: serializationFormat, openStep: openStep)
         } catch let failure as FormatFailure {
             throw failure
         } catch {
-            throw FormatFailure.damaged("these changes could not be written")
+            throw FormatFailure.damaged(.writeFailed)
         }
     }
 

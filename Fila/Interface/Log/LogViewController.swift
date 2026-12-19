@@ -151,19 +151,7 @@ final class LogViewController: UIViewController {
     /// and the poll picks up whatever it had not said by then.
     func loadEverything() async {
         loadViewIfNeeded()
-        let answer = await daemonAnswer(within: Self.daemonPatience)
-        let (appRecords, _) = FilaLog.snapshot(since: appCursor)
-        if let last = appRecords.last {
-            appCursor = last.sequence
-        }
-        if let answer {
-            if let last = answer.records.last {
-                daemonCursor = last.sequence
-            }
-            daemonDropped = answer.dropped
-            updateDroppedNotice()
-        }
-        add(appRecords + (answer?.records ?? []))
+        await poll(requireActive: false)
         scrollsToNewestOnLayout = true
     }
 
@@ -232,9 +220,15 @@ final class LogViewController: UIViewController {
         guard !isFetching else { return }
         isFetching = true
         defer { isFetching = false }
+        await poll(requireActive: true)
+    }
+
+    private func poll(requireActive: Bool) async {
         let answer = await daemonAnswer(within: Self.daemonPatience)
-        guard !Task.isCancelled, viewIfLoaded?.window != nil,
-              navigationController?.topViewController === self else { return }
+        if requireActive {
+            guard !Task.isCancelled, viewIfLoaded?.window != nil,
+                  navigationController?.topViewController === self else { return }
+        }
         let (appRecords, _) = FilaLog.snapshot(since: appCursor)
         if let last = appRecords.last {
             appCursor = last.sequence

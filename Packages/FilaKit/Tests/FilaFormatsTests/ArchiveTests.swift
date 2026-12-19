@@ -77,15 +77,13 @@ struct ZipTests {
 
             let archive = scratch.appendingPathComponent("out.zip")
             let stamp = Date(timeIntervalSince1970: 1_700_000_000)
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addDirectory("nested/deeper", modified: stamp)
                 try withDescriptor(reading: source) { input in
                     try writer.addFile("nested/deeper/payload.bin", from: input, mode: S_IFREG | 0o755, modified: stamp)
                 }
                 try writer.addSymbolicLink("nested/link", target: "deeper/payload.bin", modified: stamp)
                 try writer.addData("top.txt", Data("hello".utf8), modified: stamp)
-                try writer.finish()
             }
 
             // Deflate has to have done something, or the writer is storing.
@@ -93,7 +91,7 @@ struct ZipTests {
                 .attributesOfItem(atPath: archive.path)[.size] as? Int ?? 0
             #expect(archiveByteCount < payload.count)
 
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             #expect(entries.map(\.declaredPath) == ["nested/deeper/", "nested/deeper/payload.bin", "nested/link", "top.txt"])
 
             let directory = entries[0]
@@ -109,8 +107,7 @@ struct ZipTests {
             #expect(entries[2].kind == .symbolicLink)
             #expect(entries[2].linkTarget == "deeper/payload.bin")
 
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(archive) { (reader) throws in
                 #expect(try reader.next()?.declaredPath == "nested/deeper/")
                 #expect(try reader.next()?.declaredPath == "nested/deeper/payload.bin")
                 #expect(try reader.data(maximumByteCount: 1 << 20) == payload)
@@ -130,11 +127,9 @@ struct ZipTests {
             // climbs out. What is under test is the *reader*: an archive
             // somebody else built is where such a name actually comes from.
             let archive = scratch.appendingPathComponent("hostile.zip")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addData("xx/xx/etc/passwd", Data("owned".utf8))
                 try writer.addData("Xabsolute", Data("owned".utf8))
-                try writer.finish()
             }
 
             var bytes = try Data(contentsOf: archive)
@@ -142,7 +137,7 @@ struct ZipTests {
             bytes.replaceEvery("Xabsolute", with: "/absolute")
             try bytes.write(to: archive)
 
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             #expect(entries.count == 2)
             #expect(entries[0].declaredPath == "../../etc/passwd")
             // Listed, so the user can see what is in the file they downloaded —
@@ -155,17 +150,15 @@ struct ZipTests {
     func `A name that is not UTF-8 lists with the bad bytes replaced and still extracts`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("mojibake.zip")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addData("aXb.txt", Data("hello".utf8))
-                try writer.finish()
             }
 
             var bytes = try Data(contentsOf: archive)
             bytes.replaceEvery("aXb.txt", with: Data([0x61, 0xFF, 0x62, 0x2E, 0x74, 0x78, 0x74]))
             try bytes.write(to: archive)
 
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             let entry = try #require(entries.first)
             // U+FFFD only ever stands in for a byte above 0x7F, so it cannot
             // manufacture a separator or a `..` — the name stays extractable.
@@ -191,8 +184,8 @@ struct ZipTests {
     func `An empty archive is still a zip`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("empty.zip")
-            try withDescriptor(writing: archive) { try ArchiveWriter(descriptor: $0, format: .zip).finish() }
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            try writeArchive(archive) { _ in }
+            let entries = try listArchive(archive)
             #expect(entries.isEmpty)
         }
     }
@@ -214,13 +207,10 @@ struct ZipTests {
             }
 
             let whole = scratch.appendingPathComponent("whole.zip")
-            try withDescriptor(writing: whole) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(whole) { writer in
                 try withDescriptor(reading: source) { try writer.addFile("payload.bin", from: $0) }
-                try writer.finish()
             }
-            try withDescriptor(reading: whole) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(whole) { reader in
                 _ = try reader.next()
                 #expect(throws: FormatFailure.cancelled) {
                     try reader.read(progress: { done, _ in done < 100_000 }) { _, _ in }
@@ -233,10 +223,8 @@ struct ZipTests {
     func `Corruption fails loudly rather than extracting the wrong bytes`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("corrupt.zip")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .zip)
+            try writeArchive(archive) { writer in
                 try writer.addData("payload.bin", samplePayload(byteCount: 4096))
-                try writer.finish()
             }
 
             // Well inside the deflated payload, past every header.
@@ -244,8 +232,7 @@ struct ZipTests {
             bytes[200] ^= 0xFF
             try bytes.write(to: archive)
 
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(archive) { reader in
                 _ = try reader.next()
                 #expect(throws: FormatFailure.self) { try reader.data() }
             }
@@ -277,8 +264,7 @@ struct ZipTests {
             let archive = scratch.appendingPathComponent("stored.zip")
 
             try good.write(to: archive)
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(archive) { reader in
                 _ = try reader.next()
                 #expect(try String(decoding: reader.data(), as: UTF8.self) == "the quick brown fox\n")
             }
@@ -286,8 +272,7 @@ struct ZipTests {
             var corrupt = good
             corrupt.replaceEvery("quick", with: "quack")
             try corrupt.write(to: archive)
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(archive) { reader in
                 _ = try reader.next()
                 #expect(throws: FormatFailure.self) { try reader.data() }
             }
@@ -322,7 +307,7 @@ struct TarTests {
             // Fila's writer deliberately never emits a redundant root entry.
             let fixture = "H4sIAAAAAAAC/+3VPQrDMAyGYc09hU+QOMY/0FP0CiYkIbQ04DrQ49dkDC20g7vkfRZp0/AhqWmlOl0E57Za7Oub3nfaiHLyB+sjx1RGyjE1bb/cc1pulfP31n7O33S7/IMNXpQm/+ousb/GaTircX7mNQ0nwaH2v6z/OE9Vv8Dv9z+YoLn/AAAAAAAAAAAAAAAA33gBvOynjgAoAAA="
             try #require(Data(base64Encoded: fixture)).write(to: archive)
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             #expect(entries[0].isRootDirectory)
             let visible = entries.enumerated().filter { !$0.element.isRootDirectory }
             #expect(visible.map(\.offset) == [1, 2])
@@ -346,18 +331,16 @@ struct TarTests {
             // Past ustar's hundred bytes, so it has to go out as a pax record.
             let longPath = "nested/" + String(repeating: "deep/", count: 30) + "payload.bin"
 
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tar)
+            try writeArchive(archive, format: .tar) { writer in
                 try writer.addDirectory("nested", modified: stamp)
                 try withDescriptor(reading: source) { input in
                     try writer.addFile("nested/payload.bin", from: input, mode: 0o755, modified: stamp)
                 }
                 try writer.addSymbolicLink("nested/link", target: "payload.bin", modified: stamp)
                 try writer.addData(longPath, Data("deep".utf8), modified: stamp)
-                try writer.finish()
             }
 
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             #expect(entries.map(\.declaredPath) == ["nested/", "nested/payload.bin", "nested/link", longPath])
             #expect(entries[0].kind == .directory)
             #expect(entries[0].modified == stamp)
@@ -366,8 +349,7 @@ struct TarTests {
             #expect(entries[2].kind == .symbolicLink)
             #expect(entries[2].linkTarget == "payload.bin")
 
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(archive) { reader in
                 while let entry = try reader.next() {
                     guard entry.declaredPath == "nested/payload.bin" else { continue }
                     #expect(try reader.data(maximumByteCount: 1 << 20) == payload)
@@ -383,13 +365,11 @@ struct TarTests {
     func `A setuid bit survives into the listing and not out of it`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("hostile.tar")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tar)
+            try writeArchive(archive, format: .tar) { writer in
                 try writer.addData("payload", Data("owned".utf8), mode: 0o4755)
-                try writer.finish()
             }
 
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             let entry = try #require(entries.first)
             #expect(entry.mode & 0o7777 == 0o4755)
             #expect(entry.permissions == 0o755)
@@ -408,12 +388,10 @@ struct TarTests {
     func `An impossible modification time is clamped rather than trapped`(stamp: Date) throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("stamped.tar")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tar)
+            try writeArchive(archive, format: .tar) { writer in
                 try writer.addData("payload", Data("x".utf8), modified: stamp)
-                try writer.finish()
             }
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             #expect(entries.count == 1)
         }
     }
@@ -426,15 +404,12 @@ struct TarTests {
             try payload.write(to: source)
 
             let archive = scratch.appendingPathComponent("out.tar")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tar)
+            try writeArchive(archive, format: .tar) { writer in
                 try withDescriptor(reading: source) { try writer.addFile("payload.bin", from: $0) }
-                try writer.finish()
             }
 
             let extracted = scratch.appendingPathComponent("extracted.bin")
-            try withDescriptor(reading: archive) { input in
-                let reader = try ArchiveReader(descriptor: input)
+            try readArchive(archive) { reader in
                 _ = try reader.next()
                 let written = try withDescriptor(writing: extracted) { try reader.read(into: $0) }
                 #expect(written == 500_000)
@@ -447,19 +422,16 @@ struct TarTests {
     func `A tar.gz is read straight through, with no scratch file in between`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("data.tar.gz")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tarGzip)
+            try writeArchive(archive, format: .tarGzip) { writer in
                 try writer.addDirectory("usr/libexec")
                 try writer.addData("usr/libexec/filad", samplePayload(byteCount: 90000))
-                try writer.finish()
             }
             // The whole reason the gzip ceiling could go: browsing this never
             // expands it to anything but a 64 KB window.
             let byteCount = try FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? Int ?? 0
             #expect(byteCount < 90000)
 
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(archive) { (reader) throws in
                 #expect(try reader.next()?.declaredPath == "usr/libexec/")
                 #expect(try reader.next()?.declaredPath == "usr/libexec/filad")
                 #expect(try reader.data(maximumByteCount: 1 << 20) == samplePayload(byteCount: 90000))
@@ -471,13 +443,10 @@ struct TarTests {
     func `A tar.xz round trips, which is what iOS repositories ship`() throws {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("data.tar.xz")
-            try withDescriptor(writing: archive) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tarXz)
+            try writeArchive(archive, format: .tarXz) { writer in
                 try writer.addData("control", Data("Package: wiki.qaq.fila\n".utf8))
-                try writer.finish()
             }
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(archive) { (reader) throws in
                 #expect(try reader.next()?.declaredPath == "control")
                 #expect(try String(decoding: reader.data(), as: UTF8.self) == "Package: wiki.qaq.fila\n")
             }
@@ -503,7 +472,7 @@ struct TarTests {
             try #require(Data(base64Encoded: Self.hardLinkTarGzip, options: .ignoreUnknownCharacters))
                 .write(to: archive)
 
-            let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(archive)
             #expect(entries.map(\.declaredPath) == ["original.txt", "second.txt", "link.txt"])
             #expect(entries[0].hardLinkTarget == nil)
             // A second name for a file that already exists, with no bytes of its
@@ -534,8 +503,7 @@ struct ForeignFormatTests {
             let archive = scratch.appendingPathComponent("fixture.7z")
             try #require(Data(base64Encoded: Self.sevenZip, options: .ignoreUnknownCharacters)).write(to: archive)
 
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(archive) { reader in
                 var contents: [String: String] = [:]
                 var members: [String: ArchiveEntry] = [:]
                 while let entry = try reader.next() {
@@ -569,8 +537,7 @@ struct ForeignFormatTests {
             let archive = scratch.appendingPathComponent("payload.txt.gz")
             try #require(Data(base64Encoded: Self.lonelyGzip, options: .ignoreUnknownCharacters)).write(to: archive)
 
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor, name: "payload.txt.gz")
+            try readArchive(archive, name: "payload.txt.gz") { reader in
                 let entry = try #require(try reader.next())
                 #expect(entry.declaredPath == "payload.txt")
                 // The format records no length. Saying so beats inflating a
@@ -587,8 +554,7 @@ struct ForeignFormatTests {
         try withScratch { scratch in
             let archive = scratch.appendingPathComponent("payload.txt.gz")
             try #require(Data(base64Encoded: Self.lonelyGzip, options: .ignoreUnknownCharacters)).write(to: archive)
-            try withDescriptor(reading: archive) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor, name: "payload.txt.gz")
+            try readArchive(archive, name: "payload.txt.gz") { reader in
                 _ = try reader.next()
                 #expect(throws: FormatFailure.self) { try reader.data(maximumByteCount: 8) }
             }
@@ -626,10 +592,8 @@ struct ArTests {
     func `A .deb lists its members, and the control tarball opens through a second reader`() throws {
         try withScratch { scratch in
             let control = scratch.appendingPathComponent("control.tar.gz")
-            try withDescriptor(writing: control) { descriptor in
-                let writer = try ArchiveWriter(descriptor: descriptor, format: .tarGzip)
+            try writeArchive(control, format: .tarGzip) { writer in
                 try writer.addData("control", Data("Package: wiki.qaq.fila\nVersion: 1.0\n".utf8))
-                try writer.finish()
             }
             let controlBytes = try Data(contentsOf: control)
 
@@ -640,7 +604,7 @@ struct ArTests {
                 ("data.tar", Data(repeating: 0, count: 1024)),
             ]).write(to: package)
 
-            let entries = try withDescriptor(reading: package) { try ArchiveReader.list(descriptor: $0) }
+            let entries = try listArchive(package)
             #expect(entries.map(\.declaredPath) == ["debian-binary", "control.tar.gz", "data.tar"])
             #expect(entries.allSatisfy { $0.kind == .regular })
             #expect(entries[0].mode & 0o777 == 0o644)
@@ -649,15 +613,13 @@ struct ArTests {
             // its own, then open a second reader on that descriptor. The gzip in
             // the middle needs no step of its own any more.
             let extracted = scratch.appendingPathComponent("extracted.tar.gz")
-            try withDescriptor(reading: package) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(package) { reader in
                 while let entry = try reader.next() {
                     guard entry.declaredPath == "control.tar.gz" else { continue }
                     try withDescriptor(writing: extracted) { try reader.read(into: $0) }
                 }
             }
-            try withDescriptor(reading: extracted) { descriptor in
-                let reader = try ArchiveReader(descriptor: descriptor)
+            try readArchive(extracted) { (reader) throws in
                 #expect(try reader.next()?.declaredPath == "control")
                 #expect(try String(decoding: reader.data(), as: UTF8.self) == "Package: wiki.qaq.fila\nVersion: 1.0\n")
             }
@@ -680,7 +642,7 @@ struct ArchiveLocaleTests {
             let archive = scratch.appendingPathComponent("flagged.zip")
             try Self.flaggedZip(named: Self.name).write(to: archive)
             try inCLocale {
-                let entries = try withDescriptor(reading: archive) { try ArchiveReader.list(descriptor: $0) }
+                let entries = try listArchive(archive)
                 #expect(entries.map(\.declaredPath) == [Self.name])
                 #expect(entries.first?.relativePath == Self.name)
             }
@@ -693,12 +655,10 @@ struct ArchiveLocaleTests {
             let archive = scratch.appendingPathComponent("names." + format.filenameExtension)
             let folder = "文件夹"
             try inCLocale {
-                try withDescriptor(writing: archive) { descriptor in
-                    let writer = try ArchiveWriter(descriptor: descriptor, format: format)
+                try writeArchive(archive, format: format) { writer in
                     try writer.addDirectory(folder)
                     try writer.addData(folder + "/" + Self.name, Data("hello".utf8))
                     try writer.addSymbolicLink("链接", target: folder + "/" + Self.name)
-                    try writer.finish()
                 }
             }
             if format == .zip {
@@ -707,8 +667,7 @@ struct ArchiveLocaleTests {
                 #expect(bytes[7] & 0x08 != 0)
             }
             try inCLocale {
-                try withDescriptor(reading: archive) { descriptor in
-                    let reader = try ArchiveReader(descriptor: descriptor)
+                try readArchive(archive) { reader in
                     #expect(try reader.next()?.relativePath == folder)
                     #expect(try reader.next()?.relativePath == folder + "/" + Self.name)
                     #expect(try String(decoding: reader.data(), as: UTF8.self) == "hello")
@@ -727,8 +686,7 @@ struct ArchiveLocaleTests {
             let text = scratch.appendingPathComponent("plain.txt")
             try Data("not an archive".utf8).write(to: text)
             try inCLocale { c in
-                try withDescriptor(reading: text) { descriptor in
-                    let reader = try ArchiveReader(descriptor: descriptor)
+                try readArchive(text) { reader in
                     #expect(uselocale(nil) == c)
                     #expect(throws: FormatFailure.self) { try reader.next() }
                 }
@@ -800,14 +758,11 @@ struct CompressionChoiceTests {
             try withScratch { scratch in
                 let archive = scratch.appendingPathComponent("roundtrip." + format.filenameExtension)
                 let payload = samplePayload(byteCount: 32000)
-                try withDescriptor(writing: archive) { descriptor in
-                    let writer = try ArchiveWriter(descriptor: descriptor, format: format)
+                try writeArchive(archive, format: format) { writer in
                     try writer.addDirectory("folder")
                     try writer.addData("folder/data.bin", payload, mode: 0o755)
-                    try writer.finish()
                 }
-                try withDescriptor(reading: archive) { descriptor in
-                    let reader = try ArchiveReader(descriptor: descriptor)
+                try readArchive(archive) { reader in
                     var sawFile = false
                     var sawDirectory = false
                     while let entry = try reader.next() {
@@ -831,18 +786,15 @@ struct CompressionChoiceTests {
             try withScratch { scratch in
                 let archive = scratch.appendingPathComponent("mode.zip")
                 let payload = samplePayload(byteCount: 60000)
-                try withDescriptor(writing: archive) { descriptor in
-                    let writer = try ArchiveWriter(descriptor: descriptor, zipCompression: mode)
+                try writeArchive(archive, zipCompression: mode) { writer in
                     try writer.addData("data.bin", payload)
-                    try writer.finish()
                 }
                 let bytes = try Data(contentsOf: archive)
                 // The local ZIP header carries method as little-endian UInt16.
                 #expect(Array(bytes.prefix(4)) == [0x50, 0x4B, 0x03, 0x04])
                 #expect(bytes[8] == (mode == .store ? 0 : 8))
                 #expect(bytes[9] == 0)
-                try withDescriptor(reading: archive) { descriptor in
-                    let reader = try ArchiveReader(descriptor: descriptor)
+                try readArchive(archive) { reader in
                     _ = try reader.next()
                     #expect(try reader.data() == payload)
                 }

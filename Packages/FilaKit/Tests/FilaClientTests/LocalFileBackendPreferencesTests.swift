@@ -27,16 +27,45 @@ struct LocalFileBackendPreferencesTests {
     func `Absent favourites are the defaults; explicitly empty ones stay empty`() throws {
         let storage = MemoryStorage<LocalFilePreferences>()
         let backend = full(storage)
-        #expect(backend.favorites == LocalFileBackend.fullRootFavorites)
+        #expect(backend.favorites == LocalFileBackend.fullRootFavorites())
         #expect(sandboxed().favorites.isEmpty)
 
-        for path in LocalFileBackend.fullRootFavorites {
+        for path in LocalFileBackend.fullRootFavorites() {
             try backend.setFavorite(path, included: false)
         }
         #expect(backend.favorites.isEmpty)
         #expect(storage.stored?.files.favorites == [])
         // A relaunch reads the empty list, not the defaults.
         #expect(full(storage).favorites.isEmpty)
+    }
+
+    @Test
+    func `Default favourites follow the active bootstrap layout`() {
+        let backend = full()
+        backend.handshakeLanded(LocalHello(protocolVersion: 1, backend: .daemon(installRoot: "/var/jb")))
+        #expect(backend.documentsPath == "/var/mobile/Documents")
+        #expect(sandboxed().documentsPath == "/tmp/fila-sandbox")
+        #expect(backend.favorites.map(backend.absolutePath) == [
+            "/var/mobile/Documents",
+            "/var/mobile/Library/Preferences",
+            "/var/jb/Library/MobileSubstrate/DynamicLibraries",
+            "/var/jb/Applications",
+            "/var/mobile/Library/Logs/CrashReporter",
+        ])
+
+        let scratch = LocalScratch()
+        let jbroot = scratch.directory("jbroot")
+        _ = scratch.directory("jbroot/usr/libexec")
+        backend.handshakeLanded(LocalHello(protocolVersion: 1, backend: .daemon(installRoot: jbroot)))
+        #expect(backend.documentsPath == jbroot + "/var/mobile/Documents")
+        #expect(backend.favorites.map(backend.absolutePath) == [
+            jbroot + "/var/mobile/Documents",
+            jbroot + "/var/mobile/Library/Preferences",
+            jbroot + "/Library/MobileSubstrate/DynamicLibraries",
+            jbroot + "/Applications",
+            "/var/mobile/Library/Logs/CrashReporter",
+        ])
+        #expect(backend.preferences.files.favorites == nil)
     }
 
     @Test
@@ -53,6 +82,48 @@ struct LocalFileBackendPreferencesTests {
         try backend.setFavorite(a, included: false)
         #expect(backend.favorites == [b])
         #expect(!backend.isFavorite(a))
+    }
+
+    @Test
+    func `Favourite aliases belong to the target and disappear on removal`() throws {
+        let storage = MemoryStorage<LocalFilePreferences>()
+        let backend = sandboxed(storage)
+        let a = try ServicePath("a/Documents"), b = try ServicePath("b/Documents")
+        try backend.setFavorite(a, included: true)
+        try backend.setFavorite(b, included: true)
+        try backend.setFavoriteAlias("   Work  ", for: a)
+        try backend.setFavoriteAlias("Work", for: b)
+        #expect(sandboxed(storage).favoriteAlias(a) == "Work")
+        #expect(backend.favorites == [a, b])
+        try backend.setFavoriteAlias("  ", for: a)
+        #expect(backend.favoriteAlias(a) == nil)
+        try backend.setFavorite(b, included: false)
+        try backend.setFavorite(b, included: true)
+        #expect(backend.favoriteAlias(b) == nil)
+    }
+
+    @Test
+    func `Explicit and default favourites carry aliases to a replacement RootHide root`() throws {
+        let scratch = LocalScratch()
+        let oldRoot = scratch.directory("old-parent") + "/.jbroot-OLD"
+        let newRoot = scratch.directory("replacement")
+        _ = scratch.directory("replacement/usr/libexec")
+        let oldPath = try ServicePath(oldRoot + "/var/mobile/Documents")
+        let newPath = try ServicePath(newRoot + "/var/mobile/Documents")
+        let unlinked = try ServicePath("/var/mobile/Library/Logs/CrashReporter")
+        for saved: [ServicePath]? in [nil, [oldPath, unlinked]] {
+            let storage = MemoryStorage(LocalFilePreferences(
+                files: FileBackendPreferences(favorites: saved),
+                favoritesInstallRoot: oldRoot,
+                favoriteAliases: [oldPath: "Work", unlinked: "Crashes"],
+            ))
+            let backend = full(storage)
+            backend.handshakeLanded(LocalHello(protocolVersion: 1, backend: .daemon(installRoot: newRoot)))
+            #expect(backend.favoriteAlias(newPath) == "Work")
+            #expect(backend.favoriteAlias(unlinked) == "Crashes")
+            #expect(backend.favoriteAlias(oldPath) == nil)
+            #expect((storage.stored?.files.favorites == nil) == (saved == nil))
+        }
     }
 
     @Test
@@ -102,6 +173,62 @@ struct LocalFileBackendPreferencesTests {
         backend.handshakeLanded(LocalHello(protocolVersion: 1, backend: .daemon(installRoot: new)))
         #expect(backend.favorites == saved)
         #expect(storage.stored?.favoritesInstallRoot == new)
+    }
+
+    @Test
+    func `RootHide navigation restores an old absolute path and a saved relative path`() async throws {
+        let scratch = LocalScratch()
+        let old = ".jbroot-C573DEE46BB06631"
+        let new = ".jbroot-A0F2C7E39D6B51BA"
+        let suffix = "/var/mobile/Documents"
+        let oldRoot = scratch.directory(old)
+        let oldDirectory = scratch.directory(old + suffix)
+        scratch.directory(old + "/usr/libexec")
+        let original = full()
+        original.handshakeLanded(LocalHello(protocolVersion: 1, backend: .daemon(installRoot: oldRoot)))
+        let stored = original.storedNavigationPath(oldDirectory)
+        #expect(stored == "jbroot:" + suffix)
+        #expect(original.storedNavigationPath(oldRoot) == "jbroot:/")
+        #expect(original.restoredNavigationPath("jbroot:/") == oldRoot)
+
+        try FileManager.default.removeItem(atPath: oldRoot)
+        let newRoot = scratch.directory(new)
+        let newDirectory = scratch.directory(new + suffix)
+        scratch.directory(new + "/usr/libexec")
+        scratch.file(new + suffix + "/marker.txt")
+        let node = try ServicePath(oldDirectory)
+        let timestamp = Date(timeIntervalSince1970: 1)
+        let storage = MemoryStorage(LocalFilePreferences(files: .init(
+            recents: [.init(path: node, visited: timestamp)],
+            lastDirectory: node,
+            folderLayouts: [node: .grid],
+        ), favoritesInstallRoot: newRoot))
+        let reopened = full(storage)
+        reopened.handshakeLanded(LocalHello(protocolVersion: 1, backend: .daemon(installRoot: newRoot)))
+
+        let current = try ServicePath(newDirectory)
+        #expect(reopened.lastDirectory == current)
+        #expect(reopened.recents == [.init(path: current, visited: timestamp)])
+        #expect(reopened.layout(for: current) == .grid)
+        #expect(storage.stored?.files.lastDirectory == current)
+        for saved in [oldDirectory, stored] {
+            let path = try #require(reopened.restoredNavigationPath(saved))
+            #expect(path == newDirectory)
+            let contents = try await reopened.access.list(directory: path, cursor: 0)
+            #expect(contents.entries.map(\.name) == ["marker.txt"])
+        }
+
+        let ordinary = "/var/mobile/Documents"
+        let sibling = scratch.path(old + "-backup" + suffix)
+        let nested = scratch.path("ordinary/" + old + suffix)
+        for path in [ordinary, sibling, nested] {
+            #expect(reopened.storedNavigationPath(path) == path)
+            #expect(reopened.restoredNavigationPath(path) == path)
+        }
+        scratch.directory(old + "/usr/libexec")
+        #expect(reopened.restoredNavigationPath(oldDirectory) == oldDirectory)
+        #expect(reopened.restoredNavigationPath("jbroot:/../var") == nil)
+        #expect(full().restoredNavigationPath(stored) == nil)
     }
 
     @Test
@@ -222,7 +349,7 @@ struct LocalFileBackendPreferencesTests {
         storage.failure = Boom()
         let backend = full(storage)
         #expect(backend.loadFailure != nil)
-        #expect(backend.favorites == LocalFileBackend.fullRootFavorites, "defaults, not what could not be read")
+        #expect(backend.favorites == LocalFileBackend.fullRootFavorites(), "defaults, not what could not be read")
         storage.failure = nil
         #expect(throws: Boom.self) { try backend.setFavorite(ServicePath("new"), included: true) }
         #expect(try storage.stored?.files.favorites == [ServicePath("keep")])
@@ -235,7 +362,7 @@ struct LocalFileBackendPreferencesTests {
         let backend = full(storage)
         storage.failure = Boom()
         #expect(throws: Boom.self) { try backend.setFavorite(ServicePath("new"), included: true) }
-        #expect(backend.favorites == LocalFileBackend.fullRootFavorites)
+        #expect(backend.favorites == LocalFileBackend.fullRootFavorites())
     }
 
     /// Collects a sidebar stream from a task that is never cancelled.

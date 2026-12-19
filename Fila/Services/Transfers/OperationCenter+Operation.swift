@@ -1,3 +1,4 @@
+import FilaClient
 import FilaProtocol
 import Foundation
 
@@ -9,7 +10,7 @@ extension OperationCenter {
     /// need — it carries the verb, the icon, and whether the work is over too
     /// fast for a progress row to mean anything.
     enum Kind: String {
-        case copy, move, trash, delete, compress, extract, rename, create, attributes, download
+        case copy, move, trash, delete, compress, extract, rename, create, attributes, tags, download
 
         /// Over before a progress row could be read, so its success is invisible
         /// unless something says so. This is the whole difference between a
@@ -17,6 +18,13 @@ extension OperationCenter {
         var isInstant: Bool {
             switch self {
             case .rename, .create, .attributes: true
+            default: false
+            }
+        }
+
+        var canReopen: Bool {
+            switch self {
+            case .copy, .move, .compress, .extract, .download, .tags: true
             default: false
             }
         }
@@ -35,6 +43,7 @@ extension OperationCenter {
     /// every use.
     enum State {
         case running(JobProgress?)
+        case waitingForConflict
         case finished(FilaFailure)
         /// The app was killed while this was running. Nothing came back to say
         /// how it ended, because nothing was left to say it. See `breadcrumb`.
@@ -44,7 +53,7 @@ extension OperationCenter {
     /// What is still holding the work, and therefore how it stops. Nil once
     /// nothing is: a finished operation, or one seeded from a breadcrumb.
     enum Control {
-        case job(UInt64)
+        case job(LocalJobID)
         case task(Task<Void, Never>)
     }
 
@@ -78,6 +87,7 @@ extension OperationCenter {
         var state: State
         /// Directories a finished operation should make reload.
         let affected: [String]
+        var affectedRecentPaths: [String] = []
         var control: Control?
         /// Set when the operation starts, kept only if it actually succeeded —
         /// there is nothing to put back after a failure or a cancellation.
@@ -98,10 +108,10 @@ extension OperationCenter {
         }
 
         var isRunning: Bool {
-            if case .running = state {
-                return true
+            switch state {
+            case .running, .waitingForConflict: true
+            case .finished, .interrupted: false
             }
-            return false
         }
 
         var progress: JobProgress? {
@@ -127,7 +137,7 @@ extension OperationCenter {
         }
 
         var isCancellable: Bool {
-            isRunning && control != nil && !kind.isInstant
+            isRunning && control != nil && !kind.isInstant && progress?.isCommitting != true
         }
     }
 }

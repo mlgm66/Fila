@@ -14,6 +14,15 @@ public extension FileOperations {
     @discardableResult
     func setAttributes(_ change: AttributeChange, at path: String) throws -> AttributeOutcome {
         let resolved = try resolveForWrite(path, changesInode: true)
+        if let expected = change.tagExpectation {
+            guard let attribute = change.extendedAttribute, attribute.name == LocalFileTags.attribute,
+                  !change.isRecursive, change.mode == nil, change.ownerID == nil, change.groupID == nil,
+                  change.modified == nil, change.accessed == nil, change.systemFlags == nil else {
+                throw FilaFailure(errno: EINVAL, path: resolved)
+            }
+            try filaSetTags(at: resolved, data: attribute.value, expected: expected)
+            return AttributeOutcome()
+        }
         let (directory, name) = filaSplit(resolved)
         return try filaWithDirectory(directory) { parent in
             var metadata = stat()
@@ -232,4 +241,38 @@ func filaTimeSpec(_ seconds: Double) throws -> timespec {
         throw FilaFailure(code: .invalidRequest, systemError: EINVAL)
     }
     return timespec(tv_sec: second, tv_nsec: Int((seconds - whole) * 1_000_000_000))
+}
+
+private func filaSetTags(at path: String, data: Data?, expected: FileTagWriteExpectation) throws {
+    let (directory, name) = filaSplit(path)
+    try filaWithDirectory(directory) { parent in
+        let file = try filaCheck(path) { openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        defer { close(file) }
+        var metadata = stat()
+        try filaCheck(path) { fstat(file, &metadata) }
+        guard metadata.st_mode & S_IFMT == S_IFREG || metadata.st_mode & S_IFMT == S_IFDIR,
+              UInt64(metadata.st_ino) == expected.inode,
+              UInt64(UInt32(bitPattern: metadata.st_dev)) == expected.device,
+              filaSeconds(metadata.st_birthtimespec) == expected.creation else {
+            throw FilaFailure(errno: ESTALE, path: path)
+        }
+        let key = LocalFileTags.attribute
+        let size = fgetxattr(file, key, nil, 0, 0, 0)
+        if let expectedBytes = expected.data {
+            guard size == expectedBytes.count else { throw FilaFailure(errno: EBUSY, path: path) }
+            var actual = Data(count: size)
+            let read = actual.withUnsafeMutableBytes { fgetxattr(file, key, $0.baseAddress, $0.count, 0, 0) }
+            guard read == size, actual == expectedBytes else { throw FilaFailure(errno: EBUSY, path: path) }
+        } else {
+            guard size < 0, errno == ENOATTR else { throw FilaFailure(errno: EBUSY, path: path) }
+        }
+        if let data {
+            let mode = expected.data == nil ? XATTR_CREATE : XATTR_REPLACE
+            try filaCheck(path) {
+                data.withUnsafeBytes { fsetxattr(file, key, $0.baseAddress, $0.count, 0, mode) }
+            }
+        } else if expected.data != nil {
+            try filaCheck(path) { fremovexattr(file, key, 0) }
+        }
+    }
 }

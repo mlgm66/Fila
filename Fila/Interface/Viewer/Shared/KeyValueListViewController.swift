@@ -87,12 +87,6 @@ final class KeyValueListViewController: TabContentTableViewController {
         point _: CGPoint,
     ) -> UIContextMenuConfiguration? {
         guard let entry = source.itemIdentifier(for: indexPath) else { return nil }
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            UIMenu(children: [
-                UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in
-                    UIPasteboard.general.string = entry.value
-                },
-            ])
-        }
+        return copyContextMenu(entry.value)
     }
 }

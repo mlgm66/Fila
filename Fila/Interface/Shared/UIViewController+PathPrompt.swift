@@ -1,4 +1,5 @@
 import AlertController
+import FilaBackendUI
 import UIKit
 
 extension UIViewController {
@@ -20,7 +21,7 @@ extension UIViewController {
                 guard let path = FilaLink.canonical(path) else { return }
                 open(path)
             },
-        ).typingLiterally()
+        ).typingLiterally().withFilledAlertButtons()
         present(alert, animated: true)
     }
 }

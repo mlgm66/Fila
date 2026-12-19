@@ -13,6 +13,7 @@ extension OperationCenter.Kind {
         case .rename: String(localized: "Renaming…")
         case .create: String(localized: "Creating…")
         case .attributes: String(localized: "Changing Attributes…")
+        case .tags: String(localized: "Updating Tags…")
         case .download: String(localized: "Downloading…")
         }
     }
@@ -28,7 +29,7 @@ extension OperationCenter.Kind {
         case .extract: String(localized: "Extracted")
         case .rename: String(localized: "Renamed")
         case .create: String(localized: "Created")
-        case .attributes: String(localized: "Attributes Changed")
+        case .attributes, .tags: String(localized: "Attributes Changed")
         case .download: String(localized: "Downloaded")
         }
     }
@@ -40,7 +41,7 @@ extension OperationCenter.Kind {
     var symbol: String {
         switch self {
         case .copy: "doc.on.doc"
-        case .move: "scissors"
+        case .move: "arrow.right.doc.on.clipboard"
         case .trash: "trash"
         case .delete: "trash"
         case .compress: "doc.zipper"
@@ -48,6 +49,7 @@ extension OperationCenter.Kind {
         case .rename: "pencil"
         case .create: "plus"
         case .attributes: "doc.badge.gearshape"
+        case .tags: "tag"
         case .download: "arrow.down.circle"
         }
     }

@@ -26,6 +26,24 @@ extension OperationCenter {
         }
     }
 
+    func indexTaggedTrash(_ tracked: [(String, [IndexedTagItem])], job: UUID) async {
+        var volumes: [String: [String]] = [:]
+        for (origin, _) in tracked {
+            let parent = (origin as NSString).deletingLastPathComponent
+            if let volume = try? await session.perform({ try await $0.volumeInfo(for: parent) }) {
+                volumes[volume.mountPoint, default: []].append(origin)
+            }
+        }
+        for (mount, origins) in volumes {
+            guard let found = try? await locate(origins, identity: job, inTrashOf: mount) else { continue }
+            for (path, items) in tracked {
+                if let destination = found[path] {
+                    FileTagStore.shared.relocated(from: path, to: destination, items: items)
+                }
+            }
+        }
+    }
+
     private func locate(
         _ origins: [String],
         identity: UUID,
@@ -66,7 +84,7 @@ extension OperationCenter {
     ///
     /// `started` receives each restore in turn: the items go home one at a
     /// time, and a cross-volume one is a whole copy of the file.
-    func putBack(trashed paths: [String], started: ((UInt64) -> Void)? = nil) async throws {
+    func putBack(trashed paths: [String], started: ((LocalJobID) -> Void)? = nil) async throws {
         // One item's refusal is no reason to leave the rest in the trash: every
         // item is tried, and the first refusal is what the caller hears about.
         // A Cancel is not a refusal — it stops the items still waiting too.
@@ -98,8 +116,10 @@ extension OperationCenter {
         _ path: String,
         to original: String,
         identity: UUID? = nil,
-        started: ((UInt64) -> Void)? = nil,
+        started: ((LocalJobID) -> Void)? = nil,
     ) async throws {
+        let tags = FileTagStore.shared
+        let originals = tags.indexedItems(under: path)
         let outcome = try await awaitJob(
             JobRequest(
                 kind: .restore,
@@ -113,6 +133,7 @@ extension OperationCenter {
             started: started,
         )
         guard outcome.code == .success else { throw outcome }
+        tags.relocated(from: path, to: original, items: originals)
     }
 
     private static func join(_ directory: String, _ name: String) -> String {

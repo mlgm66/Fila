@@ -37,6 +37,11 @@ public enum FilaJobKind: UInt64, Sendable, Codable {
 
 /// One job as the client asks for it.
 public struct JobRequest: Sendable, Hashable, Codable {
+    public enum FolderConflict: UInt64, Sendable, Hashable, Codable {
+        case merge = 1
+        case replace = 2
+    }
+
     public var kind: FilaJobKind
     /// Absolute paths. Multi-select is the normal case, not the exception.
     public var sources: [String]
@@ -52,6 +57,9 @@ public struct JobRequest: Sendable, Hashable, Codable {
     /// Replace what is already at the destination. When false a collision fails
     /// the job with `EEXIST` and the client asks the user what to do.
     public var overwrite: Bool
+    /// 单项复制或移动时保留两份，完成消息的 path 是实际写入的位置。
+    public var keepBoth: Bool
+    public var folderConflict: FolderConflict?
     /// The "I know what I am doing" switch. Honoured for every protected node
     /// except the volume root and the bootstrap root, which have no recovery
     /// path on a phone.
@@ -71,6 +79,8 @@ public struct JobRequest: Sendable, Hashable, Codable {
         useTrash: Bool = false,
         trashID: UUID? = nil,
         overwrite: Bool = false,
+        keepBoth: Bool = false,
+        folderConflict: FolderConflict? = nil,
         overrideGuard: Bool = false,
         query: SearchQuery? = nil,
         archive: ArchiveOptions? = nil,
@@ -81,6 +91,8 @@ public struct JobRequest: Sendable, Hashable, Codable {
         self.useTrash = useTrash
         self.trashID = trashID
         self.overwrite = overwrite
+        self.keepBoth = keepBoth
+        self.folderConflict = folderConflict
         self.overrideGuard = overrideGuard
         self.query = query
         self.archive = archive
@@ -123,13 +135,18 @@ public struct JobProgress: Sendable, Hashable, Codable {
     /// search this is the directory being read, which is the honest answer to
     /// "how far has it got".
     public var currentPath: String
+    public var isCommitting: Bool
 
-    public init(bytesDone: Int64, bytesTotal: Int64, itemsDone: Int64, itemsTotal: Int64, currentPath: String) {
+    public init(
+        bytesDone: Int64, bytesTotal: Int64, itemsDone: Int64, itemsTotal: Int64, currentPath: String,
+        isCommitting: Bool = false,
+    ) {
         self.bytesDone = bytesDone
         self.bytesTotal = bytesTotal
         self.itemsDone = itemsDone
         self.itemsTotal = itemsTotal
         self.currentPath = currentPath
+        self.isCommitting = isCommitting
     }
 
     /// Nil while the total is unknown — which is a different thing from zero,

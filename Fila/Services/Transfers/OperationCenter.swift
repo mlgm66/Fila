@@ -2,6 +2,8 @@ import FilaClient
 import FilaLog
 import FilaProtocol
 import Foundation
+import AlertController
+import UIKit
 
 extension Notification.Name {
     /// Something the sidebar renders changed: favorites, recents, tabs, or the
@@ -35,16 +37,30 @@ final class OperationCenter: ObservableObject {
     /// Running first, then what recently finished, newest first.
     @Published private(set) var operations: [Operation] = []
 
+    var runningCount: Int {
+        operations.lazy.filter(\.isRunning).count
+    }
+
     /// Internal, not private: `OperationCenter+PutBack.swift` is a sibling file.
     unowned let session: FileSession
 
-    /// Completions that arrived before their row existed, with their skipped
-    /// members. See `startJob`.
-    private var earlyCompletions: [UInt64: (outcome: FilaFailure, skipped: Int64)] = [:]
-    /// `startJob` calls waiting on the daemon's reply. A completion is held
-    /// only while one is: with none outstanding nothing will ever claim it,
-    /// and an identifier the restarted daemon hands out again would.
-    private var startsInFlight = 0
+    private let jobs = JobTracker()
+    private var deliveryJobs: [UUID: LocalJobID] = [:]
+
+    private final class PendingConflict {
+        let prompt: FileDelivery.Conflict
+        let completion: CheckedContinuation<FileDelivery.ConflictChoice?, Never>
+        weak var alert: AlertViewController?
+        var isPresenting = false
+        var hasNotified = false
+
+        init(prompt: FileDelivery.Conflict, completion: CheckedContinuation<FileDelivery.ConflictChoice?, Never>) {
+            self.prompt = prompt
+            self.completion = completion
+        }
+    }
+    private var pendingConflicts: [UUID: PendingConflict] = [:]
+    private var minimizedOperations: Set<UUID> = []
 
     /// How many finished rows the list keeps. It is a receipt, not a history.
     private static let finishedLimit = 20
@@ -55,38 +71,8 @@ final class OperationCenter: ObservableObject {
         seedInterrupted()
         Task { [weak self] in
             for await update in session.link.jobEvents {
-                self?.apply(update)
+                self?.jobs.receive(update)
             }
-        }
-        session.link.onLinkLost = { [weak self] in
-            Task { @MainActor in self?.abandonDaemonJobs() }
-        }
-    }
-
-    /// Ends every running daemon job, because they have already ended.
-    ///
-    /// `filad` runs a job for the connection that asked for it and cancels
-    /// every one of a peer's jobs when the peer goes away. So a link that
-    /// dropped took the work with it, and no `.completed` is ever coming for
-    /// those rows — left alone they sit at 40% for the life of the app, and
-    /// anything awaiting one through `runJob` waits with them.
-    ///
-    /// Ids are collected first because `finish` moves rows around underneath
-    /// the iteration.
-    private func abandonDaemonJobs() {
-        let lost = operations.filter { operation in
-            guard operation.isRunning, case .job = operation.control else { return false }
-            return true
-        }.map(\.id)
-        // `filad` counts identifiers from 1 again on its next run; a held
-        // completion from this connection would finish that run's job.
-        earlyCompletions.removeAll()
-        guard !lost.isEmpty else { return }
-        // Not an error the user caused, and the only explanation for rows that
-        // are about to end at 40%: the connection went and took the jobs with it.
-        FilaLog.warning("link lost, \(lost.count) running job(s) ended with it")
-        for identity in lost {
-            finish(identity, FilaFailure(code: .operationFailed, systemError: ECONNRESET))
         }
     }
 
@@ -101,9 +87,6 @@ final class OperationCenter: ObservableObject {
 
     func move(_ paths: [String], to destination: String, overwrite: Bool = false) {
         let request = JobRequest(kind: .move, sources: paths, destination: destination, overwrite: overwrite)
-        // A safe inverse needs an identity that survives the move. Ordinary
-        // moves carry no recovery record, so undoing by name could move a
-        // different file that subsequently occupied the destination.
         begin(request, kind: .move, subtitle: Self.describe(paths, destination: destination))
     }
 
@@ -112,7 +95,7 @@ final class OperationCenter: ObservableObject {
     func trash(
         _ paths: [String],
         feedback: Feedback = .automatic,
-        started: ((UInt64) -> Void)? = nil,
+        started: ((LocalJobID) -> Void)? = nil,
     ) async throws -> FilaFailure {
         let identity = UUID()
         var recorded: [String] = []
@@ -129,7 +112,9 @@ final class OperationCenter: ObservableObject {
             : Undo(title: String(localized: "Put Back")) { [weak self] in
                 try await self?.putBack(recorded, identity: identity)
             }
-        return try await awaitJob(
+        let tags = FileTagStore.shared
+        let tracked = recorded.map { ($0, tags.indexedItems(under: $0)) }.filter { !$0.1.isEmpty }
+        let result = try await awaitJob(
             JobRequest(kind: .delete, sources: paths, useTrash: true, trashID: identity),
             kind: .trash,
             subtitle: Self.describe(paths),
@@ -137,6 +122,10 @@ final class OperationCenter: ObservableObject {
             feedback: feedback,
             started: started,
         )
+        if !tracked.isEmpty {
+            await indexTaggedTrash(tracked, job: identity)
+        }
+        return result
     }
 
     /// `removefile(3)`. There is nothing left to put back, so there is no undo.
@@ -158,63 +147,63 @@ final class OperationCenter: ObservableObject {
         undo: Undo? = nil,
         feedback: Feedback = .automatic,
         whenFinished: ((FilaFailure) -> Void)? = nil,
-    ) async throws -> UInt64 {
+    ) async throws -> LocalJobID {
+        try await startTrackedJob(request) { identifier in
+            let operation = Operation(
+                kind: kind,
+                title: title,
+                subtitle: subtitle,
+                logSubject: Self.describeForLog(request.sources, destination: request.destination),
+                state: .running(nil),
+                affected: Self.affectedDirectories(for: request),
+                affectedRecentPaths: Self.affectedRecentPaths(for: request),
+                control: .job(identifier),
+                undo: undo,
+                feedback: feedback,
+                whenFinished: whenFinished,
+            )
+            append(operation)
+            return { [weak self, identity = operation.id] event in
+                switch event {
+                case let .progress(progress):
+                    self?.report(identity, progress: progress)
+                case let .completed(failure, skipped):
+                    self?.finish(identity, failure, skipped: skipped)
+                }
+            }
+        }
+    }
+
+    private static func affectedDirectories(for request: JobRequest) -> [String] {
         var directories = request.sources.map { ($0 as NSString).deletingLastPathComponent }
         if let destination = request.destination {
-            // The destination gains entries; its parent gains the destination.
-            // An extraction folder and a new archive are both created by the
-            // job, so the folder listing them is only right afterwards.
             directories.append(destination)
             directories.append((destination as NSString).deletingLastPathComponent)
         }
-        startsInFlight += 1
-        // Runs after the held completion below is claimed, or after a start
-        // that failed: either way the last outstanding start takes every
-        // completion still held with it — a reply lost to a dropped
-        // connection leaves one nothing will ever claim.
-        defer {
-            startsInFlight -= 1
-            if startsInFlight == 0 {
-                earlyCompletions.removeAll()
+        return Array(Set(directories))
+    }
+
+    private static func affectedRecentPaths(for request: JobRequest) -> [String] {
+        switch request.kind {
+        case .delete, .restore:
+            return request.sources
+        case .move:
+            guard let destination = request.destination else { return request.sources }
+            return request.sources + request.sources.map {
+                (destination as NSString).appendingPathComponent(($0 as NSString).lastPathComponent)
             }
+        default:
+            return []
         }
-        let identifier = try await session.perform { try await $0.startJob(request) }
-        // `filad` counts job identifiers from the start of each run, so one can
-        // come back while a row that never heard `.completed` — the daemon was
-        // killed, the connection went — is still holding it. That job died with
-        // the connection; say so, rather than letting this job's progress land
-        // on the wrong row and this job's cancel button stop it.
-        if let stale = index(ofJob: identifier) {
-            operations[stale].state = .interrupted
-            operations[stale].control = nil
-            operations[stale].undo = nil
-            // Anything awaiting that row is told here, because nothing else
-            // ever will be: the connection that would have carried its
-            // `.completed` is the one that went away.
-            operations[stale].whenFinished?(FilaFailure(code: .operationFailed, systemError: ECONNRESET))
-            operations[stale].whenFinished = nil
-        }
-        let operation = Operation(
-            kind: kind,
-            title: title,
-            subtitle: subtitle,
-            logSubject: Self.describeForLog(request.sources, destination: request.destination),
-            state: .running(nil),
-            affected: Array(Set(directories)),
-            control: .job(identifier),
-            undo: undo,
-            feedback: feedback,
-            whenFinished: whenFinished,
-        )
-        append(operation)
-        // A job small enough to finish inside its own `startJob` round trip has
-        // already reported itself by now. `jobEvents` is drained by a different
-        // task from the one awaiting the reply, so the order is not ours to
-        // choose; the completion is held until there is a row to put it on.
-        if let early = earlyCompletions.removeValue(forKey: identifier) {
-            finish(operation.id, early.outcome, skipped: early.skipped)
-        }
-        return identifier
+    }
+
+    @discardableResult
+    private func startTrackedJob(
+        _ request: JobRequest, register: (LocalJobID) -> JobTracker.Handler,
+    ) async throws -> LocalJobID {
+        try await jobs.start({
+            try await session.perform { try await $0.startJob(request) }
+        }, register: register)
     }
 
     /// Starts a job, waits for it, and hands back the daemon's own verdict.
@@ -222,14 +211,6 @@ final class OperationCenter: ObservableObject {
     /// Used when subsequent work or recovery choices depend on the verdict:
     /// Shortcuts, WebDAV responses, clipboard completion and delete failures.
     ///
-    /// Feedback stays explicit: `.silent` callers own all presentation;
-    /// `.successOnly` callers own errors while retaining completion and Undo.
-    ///
-    /// A daemon that dies mid-job used to leave this waiting forever, because
-    /// nothing synthesized the `.completed` that would never arrive. That is
-    /// fixed at the source: `LocalFileAccess.onLinkLost` turns a dropped connection
-    /// into a failure for every job the peer had running, which resumes this
-    /// wait and stops the transfers row spinning at the same time.
     /// `started` receives the job identifier once its row exists, for a caller
     /// that wants to show progress for the job it is waiting on. A job that
     /// finished inside `startJob` has no row left by then; a caller reading it
@@ -240,7 +221,7 @@ final class OperationCenter: ObservableObject {
         subtitle: String,
         undo: Undo? = nil,
         feedback: Feedback = .automatic,
-        started: ((UInt64) -> Void)? = nil,
+        started: ((LocalJobID) -> Void)? = nil,
     ) async throws -> FilaFailure {
         try await withCheckedThrowingContinuation { continuation in
             Task { @MainActor in
@@ -264,13 +245,20 @@ final class OperationCenter: ObservableObject {
         }
     }
 
-    private func begin(_ request: JobRequest, kind: Kind, subtitle: String, undo: Undo? = nil) {
+    private func begin(
+        _ request: JobRequest, kind: Kind, subtitle: String, undo: Undo? = nil,
+        whenFinished: ((FilaFailure) -> Void)? = nil,
+    ) {
         guard !request.sources.isEmpty else { return }
         let logSubject = Self.describeForLog(request.sources, destination: request.destination)
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await startJob(request, kind: kind, title: kind.runningTitle, subtitle: subtitle, undo: undo)
+                let tags = taggedSources(for: request)
+                try await startJob(request, kind: kind, title: kind.runningTitle, subtitle: subtitle, undo: undo) { failure in
+                    self.indexDelivery(request, outcome: failure, tagged: tags)
+                    whenFinished?(failure)
+                }
             } catch {
                 record(
                     kind: kind,
@@ -292,8 +280,12 @@ final class OperationCenter: ObservableObject {
             affected: [directory, (destination as NSString).deletingLastPathComponent],
             undo: Undo(title: String(localized: "Undo")) { [weak self] in
                 try await self?.session.perform { try await $0.rename(destination, to: path, exclusive: true) }
+                RecentDirectoryCache.shared.invalidate([path, destination])
             },
-        ) { try await $0.rename(path, to: destination) }
+        ) {
+            try await $0.rename(path, to: destination)
+            RecentDirectoryCache.shared.invalidate([path, destination])
+        }
     }
 
     func create(_ template: NodeTemplate, at path: String) {
@@ -331,6 +323,7 @@ final class OperationCenter: ObservableObject {
     /// see the note on `cancel(_:)`.
     @discardableResult
     func run(
+        identity: UUID = UUID(),
         kind: Kind,
         title: String,
         subtitle: String,
@@ -339,9 +332,14 @@ final class OperationCenter: ObservableObject {
         undo: Undo? = nil,
         feedback: Feedback = .automatic,
         whenFinished: ((FilaFailure) -> Void)? = nil,
+        success: @escaping () -> FilaFailure = { FilaFailure(code: .success) },
         _ body: @escaping (@escaping (JobProgress) -> Void) async throws -> Void,
     ) -> UUID {
+        if kind == .tags {
+            operations.removeAll { $0.id == identity && !$0.isRunning }
+        }
         let operation = Operation(
+            id: identity,
             kind: kind,
             title: title,
             subtitle: subtitle,
@@ -353,14 +351,13 @@ final class OperationCenter: ObservableObject {
             feedback: feedback,
             whenFinished: whenFinished,
         )
-        let identity = operation.id
         append(operation)
         // Safe to attach afterwards: the task body cannot run until this
         // actor-isolated function suspends, which it never does.
         let task = Task { [weak self] in
             do {
                 try await body { [weak self] progress in self?.report(identity, progress: progress) }
-                self?.finish(identity, FilaFailure(code: .success))
+                self?.finish(identity, success())
             } catch let failure as FilaFailure {
                 self?.finish(identity, failure)
             } catch is CancellationError {
@@ -375,6 +372,172 @@ final class OperationCenter: ObservableObject {
         return identity
     }
 
+    func awaitDelivery(
+        _ request: JobRequest, body: @escaping (UUID) async throws -> FilaFailure,
+    ) async throws -> FilaFailure {
+        let identity = UUID()
+        let kind: Kind = request.kind == .move ? .move : .copy
+        var published = FilaFailure(code: .success)
+        return try await withCheckedThrowingContinuation { continuation in
+            run(
+                identity: identity, kind: kind, title: kind.runningTitle,
+                subtitle: Self.describe(request.sources, destination: request.destination),
+                logSubject: Self.describeForLog(request.sources, destination: request.destination),
+                affected: Self.affectedDirectories(for: request), feedback: .silent,
+                whenFinished: { failure in
+                    if failure.code == .success { continuation.resume(returning: failure) }
+                    else { continuation.resume(throwing: failure) }
+                },
+                success: { published },
+            ) { _ in
+                published = try await body(identity)
+            }
+        }
+    }
+
+    func awaitDeliveryJob(_ request: JobRequest, operation identity: UUID) async throws -> FilaFailure {
+        try Task.checkCancellation()
+        if let index = operations.firstIndex(where: { $0.id == identity }), operations[index].progress?.isCommitting == true {
+            operations[index].state = .running(nil)
+        }
+        let tags = taggedSources(for: request)
+        let outcome = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FilaFailure, Error>) in
+                Task { [self] in
+                    do {
+                        guard !deliveryIsCancelled(identity) else { throw CancellationError() }
+                        try await startTrackedJob(request) { identifier in
+                            deliveryJobs[identity] = identifier
+                            return { [weak self] event in
+                                switch event {
+                                case let .progress(progress):
+                                    self?.report(identity, progress: progress)
+                                case let .completed(failure, _):
+                                    self?.deliveryJobs[identity] = nil
+                                    if failure.systemError == ECONNRESET {
+                                        continuation.resume(throwing: failure)
+                                    } else {
+                                        continuation.resume(returning: failure)
+                                    }
+                                }
+                            }
+                        }
+                        if deliveryIsCancelled(identity) {
+                            await stopDeliveryJob(identity)
+                        }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in await self?.stopDeliveryJob(identity) }
+        }
+        if request.kind == .move {
+            RecentDirectoryCache.shared.invalidate(Self.affectedRecentPaths(for: request) + [outcome.path].compactMap { $0 })
+        }
+        indexDelivery(request, outcome: outcome, tagged: tags)
+        return outcome
+    }
+
+    private func taggedSources(for request: JobRequest) -> [String: [IndexedTagItem]] {
+        guard request.kind == .move else { return [:] }
+        return Dictionary(request.sources.map { ($0, FileTagStore.shared.indexedItems(under: $0)) },
+                          uniquingKeysWith: { first, _ in first })
+    }
+
+    private func indexDelivery(_ request: JobRequest, outcome: FilaFailure, tagged: [String: [IndexedTagItem]]) {
+        guard request.kind == .move || request.kind == .copy, let destination = request.destination else { return }
+        if outcome.code != .success, outcome.reason == .destinationExists || outcome.reason == .sameLocation || outcome.reason == .sameItem {
+            return
+        }
+        let store = FileTagStore.shared
+        for backup in outcome.recoveryPaths {
+            store.scanDeliveredItem(backup)
+        }
+        for source in request.sources {
+            let verifiedTarget = outcome.code == .success && request.sources.count == 1 ? outcome.path : nil
+            let target = verifiedTarget ?? (destination as NSString).appendingPathComponent((source as NSString).lastPathComponent)
+            if request.kind == .move, let items = tagged[source] {
+                store.relocated(from: source, to: target, items: items)
+            }
+            store.scanDeliveredItem(target)
+        }
+    }
+
+    private func deliveryIsCancelled(_ identity: UUID) -> Bool {
+        guard let operation = operations.first(where: { $0.id == identity }), case let .task(task) = operation.control else { return true }
+        return task.isCancelled
+    }
+
+    private func stopDeliveryJob(_ identity: UUID) async {
+        guard let identifier = deliveryJobs[identity] else { return }
+        try? await session.perform { access in
+            guard deliveryJobs[identity] == identifier else { return }
+            try await access.cancelJob(identifier)
+        }
+    }
+
+    func waitForConflict(
+        _ conflict: FileDelivery.Conflict, operation identity: UUID, from presenter: UIViewController?,
+    ) async -> FileDelivery.ConflictChoice? {
+        guard !Task.isCancelled, let index = operations.firstIndex(where: { $0.id == identity }) else { return nil }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let pending = PendingConflict(prompt: conflict, completion: continuation)
+                pendingConflicts[identity] = pending
+                operations[index].state = .waitingForConflict
+                if minimizedOperations.contains(identity) || !presentConflict(for: identity, from: presenter) {
+                    notifyOfConflict(pending, for: identity)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.answerConflict(for: identity, choice: nil) }
+        }
+    }
+
+    @discardableResult
+    func presentConflict(for identity: UUID, from presenter: UIViewController?) -> Bool {
+        guard let pending = pendingConflicts[identity], !pending.isPresenting,
+              FileDelivery.Conflict.canPresent(from: presenter) else { return false }
+        pending.isPresenting = true
+        Task { [weak self, weak presenter] in
+            guard let self, pendingConflicts[identity] === pending else { return }
+            let choice = await pending.prompt.ask(from: presenter) { pending.alert = $0 }
+            guard pendingConflicts[identity] === pending else { return }
+            pending.isPresenting = false
+            if let choice {
+                answerConflict(for: identity, choice: choice)
+            } else {
+                notifyOfConflict(pending, for: identity)
+            }
+        }
+        return true
+    }
+
+    func minimize(_ identity: UUID) {
+        guard operations.contains(where: { $0.id == identity && $0.isRunning }) else { return }
+        minimizedOperations.insert(identity)
+    }
+
+    private func notifyOfConflict(_ conflict: PendingConflict, for id: UUID) {
+        guard !conflict.hasNotified else { return }
+        conflict.hasNotified = true
+        Toast.show(String(localized: "Task Waiting for a Decision")) { [weak self] in
+            guard self?.pendingConflicts[id] != nil else { return }
+            TransfersViewController.presentAsSheet()
+        }
+    }
+
+    private func answerConflict(for id: UUID, choice: FileDelivery.ConflictChoice?) {
+        guard let pending = pendingConflicts.removeValue(forKey: id) else { return }
+        if let index = operations.firstIndex(where: { $0.id == id }) {
+            operations[index].state = .running(nil)
+        }
+        if choice == nil, let alert = pending.alert, !alert.isBeingDismissed { alert.dismiss(animated: true) }
+        pending.completion.resume(returning: choice)
+    }
+
     // MARK: - Stopping and putting back
 
     /// Asks an operation to stop.
@@ -384,11 +547,17 @@ final class OperationCenter: ObservableObject {
     /// a body that never checks is when it finishes — the button is honest
     /// about asking, not about arriving.
     func cancel(_ operation: Operation) {
+        guard let operation = operations.first(where: { $0.id == operation.id }), operation.isCancellable else { return }
         FilaLog.info("cancel requested · \(operation.kind.rawValue) \(operation.logged)")
         switch operation.control {
         case let .job(identifier):
-            Task { [weak self] in
-                try? await self?.session.perform { try await $0.cancelJob(identifier) }
+            Task { [weak self, identity = operation.id] in
+                guard let self else { return }
+                try? await session.perform { access in
+                    guard let current = self.operation(forJob: identifier),
+                          current.id == identity, current.isCancellable else { return }
+                    try await access.cancelJob(identifier)
+                }
             }
         case let .task(task):
             task.cancel()
@@ -422,50 +591,13 @@ final class OperationCenter: ObservableObject {
 
     // MARK: - Events
 
-    private func apply(_ update: JobUpdate) {
-        guard let index = index(ofJob: update.identifier) else {
-            // The row is not here yet — see `startJob`. Progress lost in that
-            // gap costs nothing; a completion costs the row running forever.
-            if case let .completed(failure, skipped) = update.event {
-                holdEarly(update.identifier, failure, skipped: skipped)
-            }
-            return
-        }
-        let identity = operations[index].id
-        switch update.event {
-        case let .progress(progress):
-            report(identity, progress: progress)
-        case let .completed(failure, skipped):
-            finish(identity, failure, skipped: skipped)
-        }
-    }
-
     /// The row a daemon job is running on, for a screen that wants to watch
     /// exactly the operation it just started.
-    func operation(forJob identifier: UInt64) -> Operation? {
-        index(ofJob: identifier).map { operations[$0] }
-    }
-
-    private func index(ofJob identifier: UInt64) -> Int? {
-        operations.firstIndex {
-            if case let .job(existing)? = $0.control {
-                return existing == identifier
-            }
-            return false
+    func operation(forJob identifier: LocalJobID) -> Operation? {
+        operations.first {
+            guard case let .job(current) = $0.control else { return false }
+            return current == identifier
         }
-    }
-
-    private func holdEarly(_ identifier: UInt64, _ failure: FilaFailure, skipped: Int64) {
-        // A late completion for a row the lost link already ended, with no
-        // start waiting to claim it, belongs to nothing.
-        guard startsInFlight > 0 else { return }
-        // Bounded: every identifier here came from a `startJob` about to claim
-        // it. The one that never does is a reply lost to a dropped connection,
-        // and dropping the oldest is the whole recovery it needs.
-        if earlyCompletions.count >= 16 {
-            earlyCompletions.removeAll()
-        }
-        earlyCompletions[identifier] = (failure, skipped)
     }
 
     private func report(_ identity: UUID, progress: JobProgress) {
@@ -478,6 +610,7 @@ final class OperationCenter: ObservableObject {
     private func finish(_ identity: UUID, _ failure: FilaFailure, skipped: Int64 = 0) {
         guard let index = operations.firstIndex(where: { $0.id == identity }),
               operations[index].isRunning else { return }
+        minimizedOperations.remove(identity)
         operations[index].state = .finished(failure)
         operations[index].skippedItems = skipped
         operations[index].control = nil
@@ -500,6 +633,10 @@ final class OperationCenter: ObservableObject {
         operations.remove(at: index)
         place(finished)
         trimFinished()
+        if !finished.affectedRecentPaths.isEmpty {
+            let destination = failure.code == .success ? [failure.path].compactMap { $0 } : []
+            RecentDirectoryCache.shared.invalidate(finished.affectedRecentPaths + destination)
+        }
         // The browsers learn through their directory subscriptions; the
         // notification stays for the screens that are not browsers — the
         // save panel, the File Provider signal, the sidebar's trash probe.
@@ -540,7 +677,7 @@ final class OperationCenter: ObservableObject {
         // once. The daemon writes its own line for the same work; this is the
         // side that knows it was a user's tap rather than a job identifier.
         switch operation.state {
-        case .running:
+        case .running, .waitingForConflict:
             FilaLog.info("\(operation.kind.rawValue) \(operation.logged)")
         case let .finished(failure):
             // Never started. `finish` is not coming, so the verdict is here.
