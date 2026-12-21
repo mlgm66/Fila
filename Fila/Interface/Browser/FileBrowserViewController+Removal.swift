@@ -12,6 +12,16 @@ import UIKit
 /// folder while it was still there; the first listing started after the job
 /// ended shows what is really there — including an item whose delete failed.
 extension FileBrowserViewController: RemovalTracking {
+    func removalSelection(_ paths: [String]) -> [String: RemovalIdentity] {
+        let selected = Set(paths)
+        var result: [String: RemovalIdentity] = [:]
+        for node in items {
+            let path = path(ofName: node.name)
+            if selected.contains(path) { result[path] = RemovalIdentity(node) }
+        }
+        return result
+    }
+
     func removalWillStart(_ paths: [String]) {
         let names = names(in: paths)
         guard !names.isEmpty else { return }

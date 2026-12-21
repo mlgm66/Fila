@@ -146,7 +146,9 @@ final class BrowserGridCell: UICollectionViewCell {
     }
 
     static func layoutSection(for environment: NSCollectionLayoutEnvironment) -> NSCollectionLayoutSection {
-        let columns = max(2, Int(environment.container.effectiveContentSize.width / 112))
+        let width = environment.container.effectiveContentSize.width
+        let side = FileListLayout.margin(width: width, regularWidth: environment.traitCollection.horizontalSizeClass == .regular)
+        let columns = max(2, Int(width / 112))
         let item = NSCollectionLayoutItem(layoutSize: NSCollectionLayoutSize(
             widthDimension: .fractionalWidth(1),
             heightDimension: .fractionalHeight(1),
@@ -165,9 +167,9 @@ final class BrowserGridCell: UICollectionViewCell {
         section.interGroupSpacing = FilaUI.Spacing.small
         section.contentInsets = .init(
             top: FilaUI.Spacing.small,
-            leading: FilaUI.Spacing.medium,
+            leading: side,
             bottom: FilaUI.Spacing.small,
-            trailing: FilaUI.Spacing.medium,
+            trailing: side,
         )
         return section
     }

@@ -39,6 +39,22 @@ extension OperationCenter {
         }
     }
 
+    func copyForDrop(_ sources: [FileLocation], into workspace: DropWorkspace) async throws -> TransferOutcome {
+        let backends = BackendComposition.fileBackends
+        let target = try workspace.destination()
+        return await run(
+            names: sources.map { $0.path.name ?? "" },
+            logged: sources.map { "\($0.backend):\($0.path)" },
+            sourceDirectories: [],
+            into: FileLocation(backend: target.backend, path: target.directory),
+            dropTarget: target,
+            mode: .copy,
+            policy: .failIfExists,
+        ) {
+            try await Self.source(for: sources, in: backends)
+        }
+    }
+
     /// Local files to `destination` — a selection, or the app workspace
     /// holding what another app dropped — read through the local layer
     /// rooted at the folder they share. Not as the local backend's
@@ -89,6 +105,7 @@ extension OperationCenter {
         logged: [String],
         sourceDirectories: [String],
         into destination: FileLocation,
+        dropTarget: TransferDestination? = nil,
         mode: TransferMode,
         policy: PublishPolicy,
         source: @escaping @Sendable () async throws -> TransferSource,
@@ -123,7 +140,7 @@ extension OperationCenter {
             ) { report in
                 let relay = ProgressRelay(report)
                 let outcome = await Self.execute(
-                    source, into: destination, mode: mode, policy: policy, backends: backends, session: self.session,
+                    source, into: destination, dropTarget: dropTarget, mode: mode, policy: policy, backends: backends, session: self.session,
                 ) { progress in
                     relay.post(JobProgress(
                         bytesDone: progress.bytesDone,
@@ -175,25 +192,32 @@ extension OperationCenter {
     private static func execute(
         _ makeSource: () async throws -> TransferSource,
         into destination: FileLocation,
+        dropTarget: TransferDestination?,
         mode: TransferMode,
         policy: PublishPolicy,
         backends: [any FileBackend],
         session: FileSession,
         progress: @escaping @Sendable (TransferProgressReport) -> Void,
     ) async -> TransferOutcome {
-        guard let destinationBackend = backends.first(where: { $0.id == destination.backend }) else {
-            return TransferOutcome(failure: TransferRefusal.nothingToTransfer, affected: [], publishedFiles: 0)
-        }
         do {
             let source = try await makeSource()
-            guard let destinationService = try await destinationBackend.fileService() as? any WritableFileService else {
-                return TransferOutcome(failure: TransferRefusal.destinationNotWritable, affected: [], publishedFiles: 0)
+            let target: TransferDestination
+            if let dropTarget {
+                target = dropTarget
+            } else {
+                guard let backend = backends.first(where: { $0.id == destination.backend }) else {
+                    throw TransferRefusal.nothingToTransfer
+                }
+                guard let service = try await backend.fileService() as? any WritableFileService else {
+                    throw TransferRefusal.destinationNotWritable
+                }
+                target = TransferDestination(backend: destination.backend, service: service, directory: destination.path)
             }
             let staging = try await session.makeTemporaryDirectory()
             defer { try? FileManager.default.removeItem(at: staging) }
             let request = TransferRequest(
                 source: source,
-                destination: TransferDestination(backend: destination.backend, service: destinationService, directory: destination.path),
+                destination: target,
                 mode: mode,
                 policy: policy,
             )

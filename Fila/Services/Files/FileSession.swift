@@ -13,6 +13,9 @@ import Foundation
 @MainActor
 final class FileSession {
     static let shared = FileSession()
+    static let trashStateChanged = Notification.Name("wiki.qaq.fila.trashStateChanged")
+    private(set) var trashHasItems = false
+    private var trashProbe: Task<Void, Never>?
 
     /// The local backend from the registry, and the access behind it. With the
     /// privileged module bundled this is its link, which chooses the daemon
@@ -63,6 +66,9 @@ final class FileSession {
         }
         link = local.access
         terminalAccess = registry.provider(PrivilegedFileAccess.self)
+        NotificationCenter.default.addObserver(forName: .filaJobFinished, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.refreshTrashState() }
+        }
         do { try local.setRecordsVisits(AppPreferences.shared.recordsRecents) }
         catch { FilaLog.error("history policy not applied: \(error)") }
     }
@@ -151,12 +157,31 @@ final class FileSession {
         // window is given.
         BrowserTabStore.noteHandshake()
         local.handshakeLanded(answer)
+        refreshTrashState()
         // A bounded wait that got there first spares the forever wait a second
         // round trip — and answers `ready()` immediately for everything after.
         if handshake == nil {
             handshake = Task { answer }
         }
         return answer
+    }
+
+    func refreshTrashState() {
+        trashProbe?.cancel()
+        guard let hello, let path = trashDirectory else { return }
+        if case .local(reach: .container) = hello.backend { return }
+        trashProbe = Task { [self] in
+            let page = try? await perform(retryOnDisconnect: true) { link in
+                let first = try await link.list(directory: path, cursor: 0)
+                if first.cursor != 0 { try? await link.closeDirectory(cursor: first.cursor) }
+                return first
+            }
+            guard !Task.isCancelled, trashDirectory == path else { return }
+            let hasItems = page?.entries.isEmpty == false
+            guard hasItems != trashHasItems else { return }
+            trashHasItems = hasItems
+            NotificationCenter.default.post(name: Self.trashStateChanged, object: self)
+        }
     }
 
     /// Every daemon call in the app goes through here.

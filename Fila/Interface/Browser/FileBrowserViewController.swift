@@ -152,6 +152,7 @@ final class FileBrowserViewController: BackendListViewController<FileNode> {
         ) { [weak self] view, _, _ in
             guard let self else { return }
             footerView = view
+            view.usesSectionInsets = session.layout(for: directory) == .grid
             view.facts = footerFacts
         }
         dataSource.supplementaryViewProvider = { collection, _, indexPath in
@@ -284,9 +285,20 @@ final class FileBrowserViewController: BackendListViewController<FileNode> {
         NotificationCenter.default.post(name: .filaPreferencesChanged, object: self)
     }
 
+    private var renderedCompactLayout = AppPreferences.shared.usesCompactLayout
+
     /// Nil sender means it came from Settings, which has no browser of its own.
     @objc private func preferencesChanged(_ note: Notification) {
         guard note.object as AnyObject? !== self else { return }
+        let compact = AppPreferences.shared.usesCompactLayout
+        if renderedCompactLayout != compact {
+            renderedCompactLayout = compact
+            if case .list = session.layout(for: directory) {
+                reconfigureVisibleItems()
+                collectionView.collectionViewLayout.invalidateLayout()
+            }
+            return
+        }
         applyLayoutPreference()
         // App folders draw LaunchServices names only while Applications is on;
         // rows decorated under the old setting need a re-list, nothing else does.
@@ -472,7 +484,7 @@ final class FileBrowserViewController: BackendListViewController<FileNode> {
     private func buildRegistrations() {
         listCell = UICollectionView.CellRegistration<IconRowCell, FileNode> { [weak self] cell, _, node in
             guard let self else { return }
-            cell.configure(node, decoration: appFolders[node.name])
+            cell.configure(node, decoration: appFolders[node.name], compact: AppPreferences.shared.usesCompactLayout)
             cell.setFileTags(FileTagStore.shared.values(at: path(of: node)))
             cell.showThumbnail(for: path(of: node), node: node, session: session)
         }

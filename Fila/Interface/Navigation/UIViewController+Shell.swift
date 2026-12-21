@@ -1,4 +1,5 @@
 import FilaBackendUI
+import FilaClient
 import FilaProtocol
 import Then
 import UIKit
@@ -46,7 +47,7 @@ extension UIViewController {
     /// A gallery lets an image viewer page through the folder's other images.
     func openFile(
         at path: String, session: FileSession, gallery: ImageGallery? = nil, snapshot: StagedViewerFile? = nil,
-        externalSource: FileImport.Source? = nil, allowsArchiveExtraction: Bool = false,
+        externalSource: FileImportQueue.Source? = nil, allowsArchiveExtraction: Bool = false,
     ) async {
         let navigation = navigationController ?? shell?.content.navigation
         let source = navigation?.topViewController
@@ -71,7 +72,7 @@ extension UIViewController {
     /// The same dispatcher when the caller already holds the item's details.
     func openFile(
         _ details: FileDetails, session: FileSession, gallery: ImageGallery? = nil, snapshot: StagedViewerFile? = nil,
-        externalSource: FileImport.Source? = nil, allowsArchiveExtraction: Bool = false,
+        externalSource: FileImportQueue.Source? = nil, allowsArchiveExtraction: Bool = false,
     ) async {
         let shell = shell
         let navigation = navigationController ?? shell?.content.navigation

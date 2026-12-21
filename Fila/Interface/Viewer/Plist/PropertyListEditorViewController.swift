@@ -71,7 +71,10 @@ final class PropertyListEditorViewController: TabContentViewController {
             }
         }
         view.addSubview(table)
-        table.snp.makeConstraints { make in make.edges.equalToSuperview() }
+        table.snp.makeConstraints { make in
+            make.top.bottom.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
+        }
         load()
         refresh()
     }

@@ -10,6 +10,49 @@ struct AtomicReplaceTests {
     let operations = FileOperations(bootstrapRoot: "")
 
     @Test
+    func sandboxCreationAndBackup() throws {
+        let defaults = AttributeChange.newItemDefaults
+        #expect(defaults.mode == 0o777)
+        if geteuid() == 0 {
+            #expect(defaults.ownerID == 501 && defaults.groupID == 501)
+        } else {
+            #expect(defaults.ownerID == nil && defaults.groupID == nil)
+        }
+
+        let folder = scratch.path("new")
+        try operations.create(.directory, at: folder)
+        let target = scratch.path("new/note.txt")
+        try operations.create(.emptyFile, at: target)
+        let link = scratch.path("new/link")
+        try operations.create(.symbolicLink(target: "note.txt"), at: link)
+        let original = try #require(metadata(of: target))
+        let temporary = scratch.file("new/staged", contents: "saved")
+        let replaced = try #require(try operations.replaceItem(
+            at: target, withTemporary: temporary, keepingBackupOf: FileVersion(original),
+        ))
+        #expect(replaced.systemError == 0)
+        #expect(metadata(of: replaced.preservedPath)?.st_ino == original.st_ino)
+        #expect(try String(contentsOfFile: link, encoding: .utf8) == "saved")
+        #expect(metadata(of: target)?.st_uid == original.st_uid)
+        #expect(metadata(of: target)?.st_gid == original.st_gid)
+        #expect(metadata(of: target)?.st_mode == original.st_mode)
+    }
+
+    @Test
+    func sandboxSaveRefusesSharedTemporary() throws {
+        let original = scratch.file("old", contents: "original", mode: 0o640)
+        let other = scratch.file("other", contents: "keep", mode: 0o600)
+        let temporary = scratch.path(".staged")
+        try #require(link(other, temporary) == 0)
+        #expect(throws: FilaFailure.self) {
+            try operations.replaceItem(at: original, withTemporary: temporary)
+        }
+        #expect(permissions(of: other) == 0o600)
+        #expect(try String(contentsOfFile: original, encoding: .utf8) == "original")
+        #expect(exists(temporary))
+    }
+
+    @Test
     func `A checked replacement keeps the exact displaced file and preserves earlier backups`() throws {
         let target = scratch.file("file.bin", contents: "original", mode: 0o640)
         let alreadyBackedUp = scratch.file("file.bin.bak", contents: "earlier")

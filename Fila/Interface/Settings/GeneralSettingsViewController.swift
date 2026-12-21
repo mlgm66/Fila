@@ -12,8 +12,8 @@ import UIKit
 ///
 final class GeneralSettingsViewController: UITableViewController {
     private enum Section: Int, CaseIterable { case browsing, fileOperations, scripts }
-    private enum BrowsingRow: Int, CaseIterable { case launchLocation, showsHidden, recordsRecents }
-    private enum FileOperationRow: Int, CaseIterable { case trash, importDirectory }
+    private enum BrowsingRow: Int, CaseIterable { case launchLocation, compactLayout, showsHidden, recordsRecents }
+    private enum FileOperationRow: Int, CaseIterable { case trash, importDirectory, emptyTrash }
 
     private let preferences = AppPreferences.shared
     private let session = FileSession.shared
@@ -30,18 +30,40 @@ final class GeneralSettingsViewController: UITableViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         tableView.reloadWithAnimation()
+        session.refreshTrashState()
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         title = String(localized: "General")
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refreshTrashRow), name: FileSession.trashStateChanged, object: session,
+        )
         navigationItem.backButtonDisplayMode = .minimal
         tableView.do {
             $0.rowHeight = UITableView.automaticDimension
             $0.estimatedRowHeight = FilaUI.minimumTapTarget
-            $0.allowsSelection = false
             $0.contentInset.bottom = FilaUI.Spacing.settingsTail
         }
+    }
+
+    private var emptyTrashRow: IndexPath {
+        IndexPath(row: FileOperationRow.emptyTrash.rawValue, section: Section.fileOperations.rawValue)
+    }
+
+    @objc private func refreshTrashRow() {
+        guard isViewLoaded, FileActions.backendHasTrash else { return }
+        tableView.reloadRows(at: [emptyTrashRow], with: .none)
+    }
+
+    override func tableView(_: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
+        indexPath == emptyTrashRow && session.trashHasItems ? indexPath : nil
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard indexPath == emptyTrashRow, let path = session.trashDirectory else { return }
+        FileActions(presenter: self, directory: path).emptyTrash()
     }
 
     override func numberOfSections(in _: UITableView) -> Int {
@@ -51,7 +73,7 @@ final class GeneralSettingsViewController: UITableViewController {
     override func tableView(_: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch Section(rawValue: section) {
         case .browsing: BrowsingRow.allCases.count
-        case .fileOperations: FileOperationRow.allCases.count
+        case .fileOperations: FileActions.backendHasTrash ? FileOperationRow.allCases.count : FileOperationRow.emptyTrash.rawValue
         default: 1
         }
     }
@@ -84,6 +106,16 @@ final class GeneralSettingsViewController: UITableViewController {
 
     override func tableView(_: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        if indexPath == emptyTrashRow {
+            var content = cell.defaultContentConfiguration()
+            content.text = String(localized: "Empty Trash")
+            content.textProperties.color = session.trashHasItems ? .systemRed : .tertiaryLabel
+            content.textProperties.numberOfLines = 0
+            cell.contentConfiguration = content
+            cell.accessibilityTraits = session.trashHasItems ? .button : [.button, .notEnabled]
+            return cell
+        }
+        cell.selectionStyle = .none
         if Section(rawValue: indexPath.section) == .browsing,
            BrowsingRow(rawValue: indexPath.row) == .launchLocation
         {
@@ -110,6 +142,10 @@ final class GeneralSettingsViewController: UITableViewController {
             title = String(localized: "Find Script Interpreters")
             enabled = preferences.redirectsScriptInterpreters
             update = { [preferences] in preferences.redirectsScriptInterpreters = $0 }
+        case .browsing where BrowsingRow(rawValue: indexPath.row) == .compactLayout:
+            title = String(localized: "Compact Layout")
+            enabled = preferences.usesCompactLayout
+            update = { [preferences] in preferences.usesCompactLayout = $0 }
         case .browsing where BrowsingRow(rawValue: indexPath.row) == .recordsRecents:
             title = String(localized: "Remember Recents")
             enabled = preferences.recordsRecents

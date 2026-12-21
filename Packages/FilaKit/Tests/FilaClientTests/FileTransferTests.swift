@@ -86,6 +86,91 @@ struct FileTransferTests {
         #expect(names(scratch, "\(prefix)/empty").isEmpty)
     }
 
+    @Test
+    func sandboxDropWorkspaceBeforeLaunchAndCleanup() throws {
+        let workspace = try DropWorkspace { throw FilaFailure(errno: EAGAIN) }
+        let url = try workspace.directory()
+        var st = stat()
+        try #require(lstat(url.path, &st) == 0)
+        #expect(st.st_uid == geteuid())
+        #expect(st.st_mode & 0o777 == 0o700)
+        let moved = url.appendingPathExtension("moved")
+        try FileManager.default.moveItem(at: url, to: moved)
+        defer { try? FileManager.default.removeItem(at: moved) }
+        try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: destination.root)
+        defer { try? FileManager.default.removeItem(at: url) }
+        destination.file("keep")
+        #expect(throws: FilaFailure.self) { try workspace.directory() }
+        #expect(throws: FilaFailure.self) { try workspace.destination() }
+        workspace.discard()
+        #expect(names(destination) == ["keep"])
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: url.path) == destination.root)
+        #expect(throws: FilaFailure.self) { try DropWorkspace { throw FilaFailure(errno: EACCES) } }
+    }
+
+    @Test
+    func sandboxDropImportFolderAndNames() throws {
+        let workspace = try DropWorkspace { throw FilaFailure(errno: EAGAIN) }
+        let directory = try workspace.directory()
+        defer { workspace.discard() }
+        source.directory("Document.pkg")
+        source.file("Document.pkg/note", contents: "input")
+        let package = URL(fileURLWithPath: source.path("Document.pkg"))
+        let copied = try workspace.stage(package, suggestedName: "Report.pkg")
+        #expect(copied.lastPathComponent == "Report.pkg")
+        #expect(try Data(contentsOf: copied.appendingPathComponent("note")) == Data("input".utf8))
+        #expect(throws: FilaFailure.self) { try workspace.stage(package, suggestedName: "Report.pkg") }
+        #expect(contents(source, "Document.pkg/note") == Data("input".utf8))
+        let file = URL(fileURLWithPath: source.file("note.txt", contents: "keep"))
+        let result = try workspace.stage(file, suggestedName: "../bad")
+        #expect(result.deletingLastPathComponent().path == directory.path)
+        #expect(result.lastPathComponent == "note.txt")
+        #expect(try Data(contentsOf: result) == Data("keep".utf8))
+        let other = URL(fileURLWithPath: source.file("other.bin"))
+        #expect(try workspace.stage(other, suggestedName: "  ").lastPathComponent == "other.bin")
+        #expect(throws: FilaFailure.self) { try workspace.stage(file, suggestedName: "note") }
+        workspace.discard()
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    @Test
+    func sandboxDropRefusesLinksAndSpecialFiles() throws {
+        let workspace = try DropWorkspace { throw FilaFailure(errno: EAGAIN) }
+        defer { workspace.discard() }
+        let regular = source.file("keep")
+        let link = source.path("link")
+        try #require(symlink(regular, link) == 0)
+        let pipe = source.path("pipe")
+        try #require(mkfifo(pipe, 0o600) == 0)
+        for path in [link, pipe] {
+            #expect(throws: FilaFailure.self) { try workspace.stage(URL(fileURLWithPath: path), suggestedName: "bad") }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: workspace.directory().path).isEmpty)
+        #expect(contents(source, "keep") != nil)
+    }
+
+    @Test
+    func sandboxDropIntoPrivateWorkspace() async throws {
+        let documents = LocalScratch()
+        let local = SandboxedLocalFileBackend(documents: URL(fileURLWithPath: documents.root), storage: MemoryStorage())
+        let workspace = try DropWorkspace { throw FilaFailure(errno: EAGAIN) }
+        defer { workspace.discard() }
+        let folder = try workspace.directory()
+        #expect(local.servicePath(forAbsolute: folder.path) == nil)
+        let service = try workspace.destination().service
+        source.file("note.txt", contents: "incoming")
+        let drop = try request(["note.txt"], mode: .copy, destination: service)
+        let first = await run(drop)
+        #expect(first.succeeded)
+        source.file("note.txt", contents: "other")
+        let duplicate = await run(drop)
+        #expect(!duplicate.succeeded)
+        #expect(try Data(contentsOf: folder.appendingPathComponent("note.txt")) == Data("incoming".utf8))
+        #expect(contents(source, "note.txt") == Data("other".utf8))
+        #expect(names(documents).isEmpty)
+        #expect(names(stagingScratch).isEmpty)
+    }
+
     // MARK: - Copies
 
     @Test

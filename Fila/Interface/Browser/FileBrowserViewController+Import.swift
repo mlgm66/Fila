@@ -1,5 +1,6 @@
 import AlertController
 import FilaBackendUI
+import FilaClient
 import FilaProtocol
 import PhotosUI
 import Then
@@ -10,7 +11,7 @@ extension FileBrowserViewController: UIDocumentPickerDelegate, PHPickerViewContr
     func importDocuments() {
         guard !isTrash else { return }
         recordDirectoryUse()
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true).then {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data, .folder], asCopy: true).then {
             $0.delegate = self
             $0.allowsMultipleSelection = true
         }
@@ -48,7 +49,7 @@ extension FileBrowserViewController: UIDocumentPickerDelegate, PHPickerViewContr
         }
     }
 
-    private func importSelection(count: Int, prepare: @escaping @MainActor (Int, URL) async throws -> URL) {
+    private func importSelection(count: Int, prepare: @escaping @MainActor (Int, DropWorkspace) async throws -> URL) {
         guard count > 0, !isTrash else { return }
         Task { await FileDelivery.importFiles(count: count, into: .local(directory), from: self, prepare: prepare) }
     }

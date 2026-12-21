@@ -54,7 +54,7 @@ public extension FileOperations {
         defer { close(descriptor) }
         var staged = stat()
         guard fstat(descriptor, &staged) == 0 else { throw FilaFailure(errno: errno, path: source) }
-        guard staged.st_mode & S_IFMT == S_IFREG else { throw FilaFailure(errno: EINVAL, path: source) }
+        guard staged.st_mode & S_IFMT == S_IFREG, staged.st_nlink == 1 else { throw FilaFailure(errno: EINVAL, path: source) }
 
         var found = stat()
         let exists = fstatat(directory, destinationName, &found, AT_SYMLINK_NOFOLLOW) == 0
@@ -66,11 +66,11 @@ public extension FileOperations {
             guard let original, original.st_mode & S_IFMT == S_IFREG, FileVersion(original) == expected else {
                 throw FilaFailure(errno: ESTALE, path: destination)
             }
-            guard staged.st_nlink == 1, staged.st_dev != original.st_dev || staged.st_ino != original.st_ino else {
-                throw FilaFailure(errno: EINVAL, path: source)
-            }
         }
         if let original {
+            guard staged.st_dev != original.st_dev || staged.st_ino != original.st_ino else {
+                throw FilaFailure(errno: EINVAL, path: source)
+            }
             // A directory at the name cannot be published over, and the
             // metadata copy below reaches that fact first: `copyfile(3)` from
             // a directory to a regular file fails with EINVAL, which reads as
@@ -97,16 +97,7 @@ public extension FileOperations {
             let existing = openat(directory, destinationName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard existing >= 0 else { throw FilaFailure(errno: errno, path: destination) }
             defer { close(existing) }
-            if let expected {
-                var opened = stat()
-                try filaCheck(destination) { fstat(existing, &opened) }
-                guard FileVersion(opened) == expected else { throw FilaFailure(errno: ESTALE, path: destination) }
-            }
-            try filaCheck(destination) {
-                fcopyfile(existing, descriptor, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR))
-            }
-            // Owner before mode: chown clears setuid and setgid.
-            try filaCheck(source) { fchown(descriptor, original.st_uid, original.st_gid) }
+            try filaCopyReplacementMetadata(from: existing, original: original, to: descriptor, path: destination)
             try filaCheck(source) { fchmod(descriptor, original.st_mode & 0o7777) }
             // The access and modification times stay the temporary's own, the
             // time of this save: sync, backup and `make` decide by them, and
@@ -134,28 +125,49 @@ public extension FileOperations {
                 throw FilaFailure(errno: errno, path: source)
             }
         }
-        if let expected, let original {
+        if let expected {
             return try filaPublishKeepingBackup(
                 in: directory, source: source, destination: destination,
-                stagedDescriptor: descriptor, expected: expected, flags: original.st_flags,
+                stagedDescriptor: descriptor, expected: expected,
             )
         }
-        try filaCheck(destination) { renameat(directory, sourceName, directory, destinationName) }
-
-        // BSD flags go on afterwards, to the file at its new name: `uchg` on
-        // the temporary would refuse the very rename that puts it in place. An
-        // original that was already immutable fails the rename above with
-        // EPERM, which is the errno the app needs to offer clearing the flag.
-        if let original, original.st_flags != 0 {
-            try filaCheck(destination) { fchflags(descriptor, original.st_flags) }
+        var current = stat()
+        guard fstatat(directory, sourceName, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              current.st_dev == staged.st_dev, current.st_ino == staged.st_ino, current.st_nlink == 1
+        else { throw FilaFailure(errno: ESTALE, path: source) }
+        if let original {
+            guard fstatat(directory, destinationName, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  FileVersion(current) == FileVersion(original)
+            else { throw FilaFailure(errno: ESTALE, path: destination) }
         }
+        let flags = original == nil ? UInt32(RENAME_EXCL) : 0
+        try filaCheck(destination) { renameatx_np(directory, sourceName, directory, destinationName, flags) }
         return nil
+    }
+}
+
+/// 在发布前复制原件的元数据，权限不足时保留原件。
+package func filaCopyReplacementMetadata(from existing: Int32, original: stat, to descriptor: Int32, path: String) throws {
+    var opened = stat()
+    try filaCheck(path) { fstat(existing, &opened) }
+    guard FileVersion(opened) == FileVersion(original) else { throw FilaFailure(errno: ESTALE, path: path) }
+    let locked = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)
+    guard original.st_flags & locked == 0 else { throw FilaFailure(errno: EPERM, path: path) }
+    var staged = stat()
+    try filaCheck(path) { fstat(descriptor, &staged) }
+    guard staged.st_nlink == 1 else { throw FilaFailure(errno: EINVAL, path: path) }
+    try filaCheck(path) { fcopyfile(existing, descriptor, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR)) }
+    if staged.st_uid != original.st_uid || staged.st_gid != original.st_gid {
+        try filaCheck(path) { fchown(descriptor, original.st_uid, original.st_gid) }
+    }
+    if original.st_flags != 0, original.st_flags != staged.st_flags {
+        try filaCheck(path) { fchflags(descriptor, original.st_flags) }
     }
 }
 
 private func filaPublishKeepingBackup(
     in directory: Int32, source: String, destination: String,
-    stagedDescriptor: Int32, expected: FileVersion, flags: UInt32,
+    stagedDescriptor: Int32, expected: FileVersion,
 ) throws -> FileReplacement {
     let sourceName = FilaPath.name(of: source)
     let targetName = FilaPath.name(of: destination)
@@ -164,7 +176,7 @@ private func filaPublishKeepingBackup(
     try filaCheck(source) { fstat(stagedDescriptor, &staged) }
     try filaCheck(source) { fstatat(directory, sourceName, &current, AT_SYMLINK_NOFOLLOW) }
     let newVersion = FileVersion(staged)
-    guard FileVersion(current) == newVersion, newVersion != expected else {
+    guard staged.st_nlink == 1, FileVersion(current) == newVersion, newVersion != expected else {
         throw FilaFailure(errno: ESTALE, path: source)
     }
     guard fstatat(directory, targetName, &current, AT_SYMLINK_NOFOLLOW) == 0, FileVersion(current) == expected else {
@@ -182,8 +194,6 @@ private func filaPublishKeepingBackup(
     let error: Int32
     if !displacedMatches || !installedMatches {
         error = ESTALE
-    } else if flags != 0, fchflags(stagedDescriptor, flags) != 0 {
-        error = errno
     } else {
         error = 0
     }

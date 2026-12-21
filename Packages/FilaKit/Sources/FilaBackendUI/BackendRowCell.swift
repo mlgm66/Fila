@@ -28,6 +28,11 @@
             artworkToken = UUID()
         }
 
+        override public func layoutSubviews() {
+            updateListMargins()
+            super.layoutSubviews()
+        }
+
         private func build() {
             iconView.do {
                 $0.contentMode = .scaleAspectFit

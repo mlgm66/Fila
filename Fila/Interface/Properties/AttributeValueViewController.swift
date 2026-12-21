@@ -36,7 +36,8 @@ final class AttributeValueViewController: TabContentViewController {
         }
         view.addSubview(textView)
         textView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
+            make.top.bottom.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
         }
     }
 

@@ -65,6 +65,27 @@
         }
     }
 
+    public extension UICollectionViewListCell {
+        func updateListMargins() {
+            let editing = configurationState.isEditing
+            let leading = editing && accessories.contains { $0.accessoryType == .multiselect }
+            let trailing = accessories.contains {
+                switch $0.accessoryType {
+                case .multiselect: false
+                case .disclosureIndicator: !editing
+                default: true
+                }
+            }
+            let regular = traitCollection.horizontalSizeClass == .regular
+            var margins = contentView.directionalLayoutMargins
+            margins.leading = FileListLayout.margin(width: bounds.width, regularWidth: regular, besideAccessory: leading)
+            margins.trailing = FileListLayout.margin(width: bounds.width, regularWidth: regular, besideAccessory: trailing)
+            if margins != contentView.directionalLayoutMargins {
+                contentView.directionalLayoutMargins = margins
+            }
+        }
+    }
+
     extension UIListContentConfiguration: @retroactive Then {}
     extension UIButton.Configuration: @retroactive Then {}
     extension UICollectionLayoutListConfiguration: @retroactive Then {}

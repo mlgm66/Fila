@@ -230,7 +230,7 @@ public struct AttributeChange: Sendable, Hashable {
     /// New user files belong to mobile, including when filad creates them.
     /// The local backend keeps its own identity (also mobile on a device).
     public static var newItemDefaults: Self {
-        Self(mode: 0o777, ownerID: geteuid() == 0 ? 501 : getuid(), groupID: geteuid() == 0 ? 501 : getgid())
+        geteuid() == 0 ? Self(mode: 0o777, ownerID: 501, groupID: 501) : Self(mode: 0o777)
     }
 
     public var mode: mode_t?

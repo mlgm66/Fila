@@ -67,6 +67,11 @@ final class AppPreferences {
 
     // MARK: - Browsing
 
+    var usesCompactLayout: Bool {
+        get { bool("usesCompactLayout", default: false) }
+        set { defaults.set(newValue, forKey: "usesCompactLayout") }
+    }
+
     struct MountVisibility: Codable {
         var order: [String] = []
         var hidden: Set<String> = []

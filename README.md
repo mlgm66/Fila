@@ -11,11 +11,9 @@ Browse, organize, and edit files on your iPhone or iPad. Install Fila on a suppo
 
 ## Install
 
-On a supported device, add the OwnGoal Studio repository in your preferred package manager:
+On a supported device, add the mlgm repository in your preferred package manager:
 
-**[apt.owngoal.dev](https://apt.owngoal.dev/)**
-
-Packages are also on [GitHub Releases](https://github.com/owngoal-dev/Fila/releases). Choose the file that matches how you install apps.
+**[mlgm66.github.io](https://mlgm66.github.io/)**
 
 | Installation | Package | File access |
 | --- | --- | --- |

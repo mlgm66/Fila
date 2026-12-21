@@ -97,7 +97,8 @@ final class ModeEditorViewController: TabContentViewController {
         buildDataSource()
         view.addSubview(table)
         table.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
+            make.top.bottom.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
         }
     }
 

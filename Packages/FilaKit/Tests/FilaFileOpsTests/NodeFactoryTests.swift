@@ -16,7 +16,8 @@ struct NodeFactoryTests {
         let node = try #require(metadata(of: path))
         #expect(node.st_mode & 0o7777 == 0o777)
         #expect(node.st_uid == (geteuid() == 0 ? 501 : getuid()))
-        #expect(node.st_gid == (geteuid() == 0 ? 501 : getgid()))
+        let parent = try #require(metadata(of: scratch.root))
+        #expect(node.st_gid == (geteuid() == 0 ? 501 : parent.st_gid))
     }
 
     @Test

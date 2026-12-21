@@ -12,6 +12,7 @@ import UIKit
 /// can show what is really there.
 @MainActor
 protocol RemovalTracking: AnyObject {
+    func removalSelection(_ paths: [String]) -> [String: RemovalIdentity]
     func removalWillStart(_ paths: [String])
     func removalDidEnd(_ paths: [String])
 }
@@ -327,39 +328,6 @@ final class FileActions {
                 ],
             ),
         ]
-    }
-
-    /// Renames each trashed item to the path the trash job wrote on it. The
-    /// items that can go home go home; the first refusal is reported after,
-    /// and an item without a note gets its own explanation.
-    func putBack(_ paths: [String]) {
-        guard !paths.isEmpty else { return }
-        presenter?.setEditing(false, animated: true)
-        // A put back off the trash volume copies the whole file back, which is
-        // as long as the delete that put it there. Same card, same reasons.
-        let cover = jobCover()
-        removals?.removalWillStart(paths)
-        Task {
-            let outcome: Error?
-            do {
-                try await session.operations.putBack(trashed: paths) { cover.show(job: $0, in: self.session.operations) }
-                outcome = nil
-            } catch { outcome = error }
-            removals?.removalDidEnd(paths)
-            cover.settle { [self] in
-                switch outcome {
-                case let failure as FilaFailure where failure.systemError == ENOATTR:
-                    let name = failure.path.map { ($0 as NSString).lastPathComponent } ?? ""
-                    activePresenter?.presentMessage(
-                        String(localized: "Cannot Put Back"),
-                        message: String(localized: "The original location of “\(name)” is unknown. It can only be deleted permanently."),
-                    )
-                case let error?: report(error)
-                case nil: break
-                }
-                didRemove()
-            }
-        }
     }
 
     /// A symlink's own `st_mode` is `0120755` on Darwin, so its execute bits

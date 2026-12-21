@@ -125,7 +125,8 @@ final class LogViewController: UIViewController {
         view.addSubview(content)
         buildDataSource()
         content.snp.makeConstraints { make in
-            make.top.leading.trailing.equalToSuperview()
+            make.top.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
             // The dropped-lines notice is a sentence, not a row: it stays clear
             // of the bottom bar rather than scrolling under it.
             make.bottom.equalTo(view.safeAreaLayoutGuide)

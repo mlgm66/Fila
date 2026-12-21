@@ -354,7 +354,7 @@ final class TabContainerViewController: UIViewController {
         }
         waiting.view.addSubview(label)
         label.snp.makeConstraints { make in
-            make.center.equalToSuperview()
+            make.center.equalTo(waiting.view.safeAreaLayoutGuide)
         }
         // The shell supplies Places for this screen too, including when the
         // split view changes between compact and wide layouts.

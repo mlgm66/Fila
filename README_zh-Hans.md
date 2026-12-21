@@ -11,11 +11,9 @@
 
 ## 安装
 
-在受支持的设备上，在你常用的包管理器中添加 OwnGoal Studio 软件源：
+在受支持的设备上，在你常用的包管理器中添加 mlgm 软件源：
 
-**[apt.owngoal.dev](https://apt.owngoal.dev/)**
-
-也可从 [GitHub Releases](https://github.com/owngoal-dev/Fila/releases) 下载。请选择与安装方式匹配的文件。
+**[mlgm66.github.io](https://mlgm66.github.io/)**
 
 | 安装方式 | 软件包 | 文件访问 |
 | --- | --- | --- |

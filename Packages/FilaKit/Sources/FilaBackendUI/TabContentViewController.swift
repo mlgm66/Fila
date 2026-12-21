@@ -4,6 +4,17 @@
     import UIKit
 
     open class TabContentViewController: UIViewController {
+        override open func viewDidLoad() {
+            super.viewDidLoad()
+            #if canImport(UIKit, _version: 9127.0.85)
+                if #available(iOS 27.1, *) {
+                    registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) { (controller: TabContentViewController, _) in
+                        controller.view.setNeedsLayout()
+                    }
+                }
+            #endif
+        }
+
         // MARK: - Navigation bar
 
         /// The screen's own actions, trailing in the navigation bar: usually

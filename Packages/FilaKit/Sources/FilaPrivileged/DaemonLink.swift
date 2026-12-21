@@ -192,6 +192,10 @@ public final class DaemonLink: PrivilegedFileAccess, @unchecked Sendable {
 
     // MARK: - Requests
 
+    public func setAppForeground(_ foreground: Bool, completion: @escaping @Sendable () -> Void) {
+        daemon.setAppForeground(foreground, completion: completion)
+    }
+
     public func closeDirectory(cursor: UInt64) async throws {
         try await service().closeDirectory(cursor: cursor)
     }

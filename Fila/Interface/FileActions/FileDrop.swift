@@ -1,6 +1,7 @@
 import AlertController
 import FilaBackendKit
 import FilaBackendUI
+import FilaClient
 import FilaProtocol
 import UIKit
 import UniformTypeIdentifiers
@@ -21,7 +22,7 @@ enum FileDrop {
     /// Move, drops the whole drop.
     static func receive(_ items: [UIDragItem], into folder: FileReference, from presenter: UIViewController) {
         let dragged = FileReference.dragged(items).filter { !$0.isAlreadyIn(folder) }
-        let arrivals = Arrivals(items, conformingTo: [.data])
+        let arrivals = Arrivals(items, conformingTo: [.data, .directory])
         Task {
             defer { arrivals.release() }
             if !dragged.isEmpty {
@@ -54,7 +55,7 @@ enum FileDrop {
             case let .remote(location): shares[location.backend, default: []].append(location)
             }
         }
-        let arrivals = Arrivals(items, conformingTo: types, reserving: !shares.isEmpty)
+        let arrivals = Arrivals(items, conformingTo: types)
         guard !paths.isEmpty || !shares.isEmpty || !arrivals.files.isEmpty else { return }
         Task {
             defer { arrivals.release() }
@@ -67,8 +68,9 @@ enum FileDrop {
                 ) { _ in
                     var fetched: [String] = []
                     for locations in shares.values {
-                        let folder = try arrivals.folder()
-                        try await fetch(locations, into: folder)
+                        let workspace = try arrivals.workspace()
+                        try await fetch(locations, into: workspace)
+                        let folder = try workspace.directory()
                         fetched += locations.map { folder.appendingPathComponent($0.path.name ?? "").path }
                     }
                     for file in arrivals.files {
@@ -86,14 +88,8 @@ enum FileDrop {
     /// A share's files into a local folder, through the one transfer. Not
     /// through `FileDelivery`: that reports its own failure, and an alert
     /// presented from inside the card's work covers the card.
-    private static func fetch(_ locations: [FileLocation], into folder: URL) async throws {
-        let local = FileSession.shared.local
-        guard let path = local.servicePath(forAbsolute: folder.path) else {
-            throw FilaFailure(code: .invalidRequest, path: folder.path)
-        }
-        let outcome = await FileSession.shared.operations.transfer(
-            locations, into: FileLocation(backend: local.id, path: path), mode: .copy, policy: .failIfExists,
-        )
+    private static func fetch(_ locations: [FileLocation], into workspace: DropWorkspace) async throws {
+        let outcome = try await FileSession.shared.operations.copyForDrop(locations, into: workspace)
         if let failure = outcome.failure {
             throw outcome.wasCancelled ? CancellationError() : failure
         }
@@ -122,36 +118,31 @@ enum FileDrop {
     /// that could not be asked for fails when it is awaited, on its own.
     @MainActor
     private final class Arrivals {
-        private let workspace: Result<URL, Error>
-        private var folders = 0
+        private var workspaces: [DropWorkspace] = []
         private(set) var files: [@Sendable () async throws -> URL] = []
 
-        /// `reserving`: a workspace is wanted even with nothing from another
-        /// app, for a share's files.
-        init(_ items: [UIDragItem], conformingTo types: [UTType], reserving: Bool = false) {
-            let providers = items.filter { $0.localObject == nil && $0.itemProvider.fileTypeIdentifier(conformingTo: types) != nil }
-                .map(\.itemProvider)
-            workspace = providers.isEmpty && !reserving
-                ? .failure(FilaFailure(errno: EINVAL))
-                : Result { try FileSession.shared.makeTemporaryDirectoryNow() }
-            files = providers.map { provider in
-                do { return try FileImport.item(provider, conformingTo: types, into: folder()) } catch { return { throw error } }
+        init(_ items: [UIDragItem], conformingTo types: [UTType]) {
+            for item in items where item.localObject == nil {
+                let provider = item.itemProvider
+                guard provider.fileTypeIdentifier(conformingTo: types) != nil else { continue }
+                do {
+                    files.append(try FileImport.item(provider, conformingTo: types, into: workspace()))
+                } catch {
+                    files.append { throw error }
+                }
             }
         }
 
-        func folder() throws -> URL {
-            folders += 1
-            let folder = try workspace.get().appendingPathComponent(String(folders))
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            return folder
+        func workspace() throws -> DropWorkspace {
+            let workspace = try DropWorkspace { try FileSession.shared.makeTemporaryDirectoryNow() }
+            workspaces.append(workspace)
+            return workspace
         }
 
-        /// Dropping a load that has not arrived cancels it.
         func release() {
             files = []
-            if case let .success(workspace) = workspace {
-                try? FileManager.default.removeItem(at: workspace)
-            }
+            for workspace in workspaces { workspace.discard() }
+            workspaces = []
         }
     }
 }

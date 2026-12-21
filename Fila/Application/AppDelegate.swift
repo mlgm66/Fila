@@ -1,5 +1,4 @@
 import AlertController
-import FilaBackendKit
 import FilaBackendUI
 import FilaLog
 import FilaTerminal
@@ -63,20 +62,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     /// A screen that went blank right after one of these lines is explained.
     func applicationDidReceiveMemoryWarning(_: UIApplication) {
         FilaLog.warning("memory warning")
-    }
-
-    /// No directory polling while nothing is on screen; coming back hints
-    /// every open browser once, because anything may have happened.
-    func applicationDidEnterBackground(_: UIApplication) {
-        for backend in BackendComposition.fileBackends {
-            backend.setObservationPaused(true)
-        }
-    }
-
-    func applicationWillEnterForeground(_: UIApplication) {
-        for backend in BackendComposition.fileBackends {
-            backend.setObservationPaused(false)
-        }
     }
 
     /// An update replaced the running copy (`ExecutableWatch`). Quitting runs

@@ -55,10 +55,11 @@ final class TabSwitcherViewController: UIViewController {
     /// Cards whose first display is an arrival, and get the blur-in.
     private var entering: Set<UUID> = []
 
-    /// The highlighted card: the tab whose page this overview opened over,
-    /// or — once that tab is closed from here — the one the store moved to.
-    private var currentTabID: UUID? {
-        content?.installedTabID ?? store.currentID
+    private var currentTabID: UUID {
+        guard let id = content?.installedTabID, store.tabs.contains(where: { $0.id == id }) else {
+            return store.currentID
+        }
+        return id
     }
 
     init(content: TabContainerViewController) {
@@ -353,6 +354,7 @@ final class TabSwitcherViewController: UIViewController {
 
 extension TabSwitcherViewController: UICollectionViewDelegate {
     func collectionView(_: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        collectionView.deselectItem(at: indexPath, animated: false)
         guard let id = dataSource.itemIdentifier(for: indexPath) else { return }
         shell?.selectTab(id)
     }

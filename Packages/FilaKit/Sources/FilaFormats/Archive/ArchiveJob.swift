@@ -579,7 +579,9 @@ private final class Placement {
         do {
             try reader.read(into: descriptor, progress: progress)
             // Owner before mode: chown clears setuid and setgid.
-            try check(relative) { fchown(descriptor, owner.ownerID ?? geteuid(), owner.groupID ?? getegid()) }
+            if let uid = owner.ownerID, let gid = owner.groupID {
+                try check(relative) { fchown(descriptor, uid, gid) }
+            }
             try check(relative) { fchmod(descriptor, permissions) }
             try synchronize(descriptor, path: ArchivePath.displayName(FilaPath.join(destination, relative)))
             try publish(temporary, as: name, in: parent, relative, file: descriptor)
@@ -595,8 +597,8 @@ private final class Placement {
         let temporary = ".fila-tmp-\(UUID().uuidString)"
         try check(relative) { symlinkat(target, parent, temporary) }
         do {
-            try check(relative) {
-                fchownat(parent, temporary, owner.ownerID ?? geteuid(), owner.groupID ?? getegid(), AT_SYMLINK_NOFOLLOW)
+            if let uid = owner.ownerID, let gid = owner.groupID {
+                try check(relative) { fchownat(parent, temporary, uid, gid, AT_SYMLINK_NOFOLLOW) }
             }
             try publish(temporary, as: name, in: parent, relative, file: nil)
         } catch {
@@ -625,14 +627,13 @@ private final class Placement {
         if let file, original.st_mode & S_IFMT == S_IFREG {
             let previous = try check(relative) { openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
             defer { close(previous) }
-            try check(relative) { fcopyfile(previous, file, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR)) }
-            try check(relative) { fchown(file, original.st_uid, original.st_gid) }
+            let path = ArchivePath.displayName(FilaPath.join(destination, relative))
+            try filaCopyReplacementMetadata(from: previous, original: original, to: file, path: path)
+        }
+        guard let current = try existing(name, in: parent, relative), FileVersion(current) == FileVersion(original) else {
+            throw failure(ESTALE, relative)
         }
         try check(relative) { renameat(parent, temporary, parent, name) }
-        // After the rename: `uchg` on the temporary would refuse it.
-        if let file, original.st_flags != 0 {
-            try check(relative) { fchflags(file, original.st_flags) }
-        }
     }
 
     /// What is at `name` now, without following it; nil when nothing is.
@@ -699,7 +700,7 @@ private final class Placement {
         }
         if made {
             created.insert(relative)
-            guard fchown(descriptor, owner.ownerID ?? geteuid(), owner.groupID ?? getegid()) == 0 else {
+            if let uid = owner.ownerID, let gid = owner.groupID, fchown(descriptor, uid, gid) != 0 {
                 let code = errno
                 close(descriptor)
                 throw failure(code, relative)

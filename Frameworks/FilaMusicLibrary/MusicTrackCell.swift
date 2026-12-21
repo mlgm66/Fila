@@ -70,6 +70,7 @@ final class MusicTrackCell: UICollectionViewListCell {
     }
 
     override func layoutSubviews() {
+        updateListMargins()
         super.layoutSubviews()
         updateSubtitle()
     }

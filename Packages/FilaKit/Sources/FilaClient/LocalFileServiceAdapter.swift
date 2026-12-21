@@ -1,5 +1,6 @@
 import Darwin
 import FilaBackendKit
+import FilaFileOps
 import FilaProtocol
 import Foundation
 
@@ -12,6 +13,7 @@ import Foundation
 final class LocalFileServiceAdapter: FileService, @unchecked Sendable {
     private let access: any LocalFileAccess
     private let rootPath: String
+    private let rootPaths: [String]
     private let observation: DirectoryObservation
 
     /// Bytes per `read(2)`/`write(2)` in `copyContents`. Large enough that a
@@ -22,6 +24,8 @@ final class LocalFileServiceAdapter: FileService, @unchecked Sendable {
     init(access: any LocalFileAccess, rootPath: String, observation: DirectoryObservation) {
         self.access = access
         self.rootPath = rootPath
+        let resolved = rootPath == "/" ? rootPath : (try? FilaPath.resolve(rootPath)) ?? rootPath
+        rootPaths = resolved == rootPath ? [rootPath] : [rootPath, resolved]
         self.observation = observation
     }
 
@@ -39,8 +43,10 @@ final class LocalFileServiceAdapter: FileService, @unchecked Sendable {
         }
         // By bytes: a String prefix compares Characters, and a child whose
         // name starts with a combining mark is one Character with its slash.
-        guard absolute == rootPath || absolute.utf8.starts(with: (rootPath + "/").utf8) else { return nil }
-        return try? ServicePath(String(decoding: absolute.utf8.dropFirst(rootPath.utf8.count), as: UTF8.self))
+        for root in rootPaths where absolute == root || absolute.utf8.starts(with: (root + "/").utf8) {
+            return try? ServicePath(String(decoding: absolute.utf8.dropFirst(root.utf8.count), as: UTF8.self))
+        }
+        return nil
     }
 
     func changes(in directory: ServicePath) async throws -> AsyncThrowingStream<Void, Error> {

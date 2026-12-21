@@ -26,6 +26,23 @@ struct LocalFileBackendTests {
     }
 
     @Test
+    func `Documents aliases expose the shared inbox without accepting adjacent folders`() throws {
+        let alias = scratch.path("alias")
+        let actual = scratch.directory("docs")
+        #expect(symlink(actual, alias) == 0)
+        let inbox = actual + "/Shared Inbox"
+        scratch.directory("docs/Shared Inbox")
+        let backend = SandboxedLocalFileBackend(
+            documents: URL(fileURLWithPath: alias), storage: MemoryStorage(), environment: .init(inboxDirectory: inbox),
+        )
+        #expect(backend.servicePath(forAbsolute: inbox)?.description == "Shared Inbox")
+        #expect(backend.servicePath(forAbsolute: alias + "/Shared Inbox")?.description == "Shared Inbox")
+        #expect(backend.servicePath(forAbsolute: actual + "-other/a") == nil)
+        #expect(backend.servicePath(forAbsolute: actual + "/../outside") == nil)
+        #expect(backend.availablePlaces(backend: .local(reach: .container))[.inbox] != nil)
+    }
+
+    @Test
     func `Both backends share one identity and resolve paths under their root`() throws {
         for (_, backend) in backends() {
             #expect(backend.id == LocalFileBackend.identifier)

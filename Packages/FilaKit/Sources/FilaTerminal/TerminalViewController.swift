@@ -177,18 +177,17 @@
             view.addSubview(sessionNotice)
             view.addSubview(statusLabel)
             terminalView.snp.makeConstraints { make in
-                make.top.equalTo(view.safeAreaLayoutGuide)
-                make.leading.trailing.equalToSuperview()
+                make.top.leading.trailing.equalTo(view.safeAreaLayoutGuide)
                 // The keyboard guide, not the safe area: an on-screen keyboard that
                 // covered the last rows would hide the line being typed.
                 make.bottom.equalTo(sessionNotice.snp.top)
             }
             sessionNotice.snp.makeConstraints { make in
-                make.leading.trailing.equalToSuperview()
+                make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
                 make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
             }
             statusLabel.snp.makeConstraints { make in
-                make.centerX.equalToSuperview()
+                make.centerX.equalTo(view.safeAreaLayoutGuide)
                 make.centerY.equalTo(view.safeAreaLayoutGuide)
                 make.width.equalTo(view.readableContentGuide).offset(-32)
             }

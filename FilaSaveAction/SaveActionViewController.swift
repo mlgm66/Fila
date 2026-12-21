@@ -1,13 +1,31 @@
 import FilaFileOps
-import FilaProtocol
 import SnapKit
 import Then
 import UIKit
-import UniformTypeIdentifiers
 
-/// Saves only user-selected file representations into the shared Inbox.
-/// No daemon connection or private entitlements are used by this extension.
+private enum SaveActionError: LocalizedError {
+    case missingAppGroup
+    case noItems
+    case tooManyItems(Int)
+    case unsupportedItem
+
+    var errorDescription: String? {
+        switch self {
+        case .missingAppGroup:
+            String(localized: "Fila’s shared Inbox is unavailable. Make sure Fila and Save to Fila are signed with the same App Group.")
+        case .noItems:
+            String(localized: "No files were provided to save.")
+        case let .tooManyItems(limit):
+            String(localized: "Unable to save more than \(limit) files at once.")
+        case .unsupportedItem:
+            String(localized: "This item cannot be saved to Fila.")
+        }
+    }
+}
+
 final class SaveActionViewController: UIViewController {
+    private static let maximumItems = 100
+
     private var started = false
     private let status = UILabel()
     private let done = UIButton(type: .system)
@@ -57,16 +75,29 @@ final class SaveActionViewController: UIViewController {
         Task { [weak self] in
             var saved = 0
             do {
-                guard !providers.isEmpty, providers.count <= 100 else { throw POSIXError(.EINVAL) }
-                for provider in providers {
-                    try await Self.save(provider)
-                    saved += 1
+                guard !providers.isEmpty else { throw SaveActionError.noItems }
+                guard providers.count <= Self.maximumItems else { throw SaveActionError.tooManyItems(Self.maximumItems) }
+                guard let group = SharedInbox.containerURL() else { throw SaveActionError.missingAppGroup }
+                let inbox = try SharedInbox.directory(in: group)
+                let result = await SharedInbox.saveProviders(providers, in: inbox) { index in
+                    if providers.count > 1 {
+                        self?.status.text = String(localized: "Saving \(index) of \(providers.count) files to Fila…")
+                    }
+                }
+                saved = result.saved
+                if let error = result.firstError {
+                    if (error as? POSIXError)?.code == .ENOTSUP { throw SaveActionError.unsupportedItem }
+                    throw error
                 }
                 self?.status.text = String(localized: "Saved to Fila’s Inbox. Open Fila to view or move the files.")
             } catch {
-                self?.status.text = String(localized: "Unable to save all files. Open Fila to view any that were saved.") + "\n"
-                    + String(localized: "Saved \(saved) of \(providers.count) files to Fila’s Inbox.")
-                    + "\n\n" + error.localizedDescription
+                if saved == 0 {
+                    self?.status.text = error.localizedDescription
+                } else {
+                    self?.status.text = String(localized: "Unable to save all files. Open Fila to view any that were saved.") + "\n"
+                        + String(localized: "Saved \(saved) of \(providers.count) files to Fila’s Inbox.")
+                        + "\n\n" + error.localizedDescription
+                }
             }
             self?.activity.stopAnimating()
             self?.done.isHidden = false
@@ -75,44 +106,5 @@ final class SaveActionViewController: UIViewController {
 
     @objc private func finish() {
         extensionContext?.completeRequest(returningItems: nil)
-    }
-
-    private static func save(_ provider: NSItemProvider) async throws {
-        guard let identifier = Bundle.main.object(forInfoDictionaryKey: "FilaAppGroupIdentifier") as? String,
-              let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
-        else { throw POSIXError(.EINVAL) }
-        let type = provider.registeredTypeIdentifiers.first { candidate in
-            guard let type = UTType(candidate) else { return false }
-            return type.conforms(to: .data) && !type.conforms(to: .url)
-        }
-        // Read off the provider here: the callback runs on the provider's own
-        // queue, and NSItemProvider is not Sendable.
-        let suggestedName = provider.suggestedName
-        // Provider URLs live only for the callback. Copy before it returns.
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            @Sendable func receive(_ url: URL?, _ error: Error?) {
-                do {
-                    guard let url, url.isFileURL else { throw error ?? POSIXError(.EINVAL) }
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer {
-                        if scoped {
-                            url.stopAccessingSecurityScopedResource()
-                        }
-                    }
-                    let inbox = try SharedInbox.directory(in: group)
-                    try SharedInbox.save(url, suggestedName: suggestedName, in: inbox)
-                    continuation.resume()
-                } catch { continuation.resume(throwing: error) }
-            }
-            if let type {
-                provider.loadFileRepresentation(forTypeIdentifier: type, completionHandler: receive)
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
-                    receive(item as? URL, error)
-                }
-            } else {
-                continuation.resume(throwing: POSIXError(.ENOTSUP))
-            }
-        }
     }
 }

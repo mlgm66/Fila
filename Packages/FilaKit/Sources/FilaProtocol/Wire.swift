@@ -207,6 +207,8 @@ public enum FilaOperation: UInt64, Sendable, CaseIterable {
 
     case replaceItemWithBackup = 22
     case lookupJob = 23
+    case setAppForeground = 24
+    case startRemoval = 25
 }
 
 public extension FilaOperation {
@@ -223,10 +225,12 @@ public extension FilaOperation {
         case .rename: "rename"
         case .setAttributes: "setattr"
         case .startJob: "startJob"
+        case .startRemoval: "startRemoval"
         case .cancelJob: "cancelJob"
         case .goodbye: "goodbye"
         case .replaceItem: "replace"
         case .lookupJob: "lookupJob"
+        case .setAppForeground: "setAppForeground"
         case .replaceItemWithBackup: "replaceWithBackup"
         case .volumeInfo: "volume"
         case .readExtendedAttribute: "getxattr"
@@ -366,6 +370,9 @@ public enum FilaWireKey {
     public static let jobKind = "job"
     public static let snapshot = "jobSnapshot"
     public static let taskID = "tid"
+    public static let notification = "notice"
+    public static let removal = "removal"
+    public static let appForeground = "fg"
     public static let jobIdentifier = "jobid"
     public static let jobPhase = "phase"
     public static let committing = "committing"

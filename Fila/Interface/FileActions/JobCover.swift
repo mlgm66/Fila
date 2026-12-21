@@ -1,9 +1,7 @@
 import FilaClient
 import UIKit
 
-/// The delayed progress card, and the wait for it to be gone. Deletion,
-/// extraction and Put Back show a job's card through it; `ProgressCard`
-/// shows its own work's.
+/// 文件夹分享和 ProgressCard 共用的延迟进度卡。
 ///
 /// `show` puts up the card — counts, Cancel and Continue — only after the
 /// same delay every progress card waits out: work that finishes in a blink

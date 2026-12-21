@@ -1,4 +1,5 @@
 import FilaLog
+import FilaProtocol
 import Foundation
 import UIKit
 import UserNotifications
@@ -7,7 +8,7 @@ import UserNotifications
 final class TaskNotifications: NSObject {
     static let shared = TaskNotifications()
 
-    private nonisolated static let openTasksKey = "openTasks"
+    private var lastResponse: (id: String, date: Date)?
     private var requestedAuthorization = false
 
     override private init() {
@@ -33,9 +34,24 @@ final class TaskNotifications: NSObject {
         }
     }
 
-    func notifyCompletion(of operation: OperationCenter.Operation, taskID: UUID?) {
-        guard operation.kind.canReopen, operation.feedback != .silent || operation.isDelivery else { return }
-        guard UIApplication.shared.applicationState == .background else { return }
+    func open(_ response: UNNotificationResponse) {
+        let notification = response.notification
+        let request = notification.request
+        let info = request.content.userInfo
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier, info["openTasks"] as? Bool == true,
+              lastResponse?.id != request.identifier || lastResponse?.date != notification.date else { return }
+        lastResponse = (request.identifier, notification.date)
+        TransfersViewController.presentAsSheet()
+        guard let target = JobNotificationTarget(userInfo: info), let kind = OperationCenter.Kind(rawValue: target.kind) else { return }
+        Task {
+            await FileSession.shared.operations.restoreNotifiedJob(id: target.operationID, taskID: target.taskID, kind: kind)
+        }
+    }
+
+    func notifyCompletion(of operation: OperationCenter.Operation) {
+        guard operation.kind.canNotify, operation.feedback != .silent || operation.isDelivery else { return }
+        guard !SceneDelegate.isForeground, UIApplication.shared.applicationState == .background,
+              let bundleID = Bundle.main.bundleIdentifier else { return }
         guard operation.succeeded || operation.failure != nil else { return }
 
         let content = UNMutableNotificationContent()
@@ -53,15 +69,10 @@ final class TaskNotifications: NSObject {
             content.body = subject
         }
         content.sound = .default
-        content.userInfo = [Self.openTasksKey: true]
-        if let taskID {
-            content.userInfo["taskID"] = taskID.uuidString
-            content.userInfo["operationID"] = operation.id.uuidString
-            content.userInfo["kind"] = operation.kind.rawValue
-        }
+        content.userInfo = ["openTasks": true]
 
         let request = UNNotificationRequest(
-            identifier: "com.mlgm.fila.task.\(operation.id.uuidString)",
+            identifier: "\(bundleID).task.\(operation.id.uuidString)",
             content: content,
             trigger: nil,
         )
@@ -80,7 +91,7 @@ extension TaskNotifications: UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void,
     ) {
         Task { @MainActor in
-            if UIApplication.shared.applicationState == .active {
+            if SceneDelegate.isForeground || UIApplication.shared.applicationState == .active {
                 completionHandler([])
             } else {
                 completionHandler([.banner, .list, .sound])
@@ -93,20 +104,9 @@ extension TaskNotifications: UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void,
     ) {
-        let info = response.notification.request.content.userInfo
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier, info[Self.openTasksKey] as? Bool == true else {
-            completionHandler()
-            return
-        }
-        let taskID = (info["taskID"] as? String).flatMap(UUID.init(uuidString:))
-        let operationID = (info["operationID"] as? String).flatMap(UUID.init(uuidString:))
-        let kindName = info["kind"] as? String
         Task { @MainActor in
-            TransfersViewController.presentAsSheet()
+            self.open(response)
             completionHandler()
-            if let taskID, let operationID, let kindName, let kind = OperationCenter.Kind(rawValue: kindName) {
-                await FileSession.shared.operations.restoreNotifiedJob(id: operationID, taskID: taskID, kind: kind)
-            }
         }
     }
 }

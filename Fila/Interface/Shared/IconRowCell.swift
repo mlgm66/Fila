@@ -5,9 +5,7 @@ import SnapKit
 import Then
 import UIKit
 
-/// A shared fixed-icon row for files, sidebar destinations and applications.
-///
-/// The image always owns a 30pt square, independent of artwork or Dynamic Type.
+/// 文件、侧边栏和应用列表共用的图标行。
 class IconRowCell: UICollectionViewListCell {
     /// The type icon, and the seam a thumbnail arrives through.
     ///
@@ -33,6 +31,9 @@ class IconRowCell: UICollectionViewListCell {
 
     private let nameLabel = UILabel()
     private let detailLabel = UILabel()
+    private let textStack = UIStackView()
+    private let rowStack = UIStackView()
+    private var layout = FileListLayout()
     private var contentLeading: Constraint?
     private var contentTrailing: Constraint?
     private var baseAccessibilityLabel = ""
@@ -63,10 +64,6 @@ class IconRowCell: UICollectionViewListCell {
     deinit { thumbnailTask?.cancel() }
 
     // MARK: - Hierarchy
-
-    /// Big enough to read at a glance on the corner of a 30pt icon, small
-    /// enough not to be the picture.
-    private static let badgeSize: CGFloat = 12
 
     private func build() {
         iconView.do {
@@ -126,22 +123,26 @@ class IconRowCell: UICollectionViewListCell {
             $0.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
 
-        let textStack = UIStackView(arrangedSubviews: [nameLabel, detailLabel]).then {
+        textStack.do {
+            $0.addArrangedSubview(nameLabel)
+            $0.addArrangedSubview(detailLabel)
             $0.axis = .vertical
-            $0.spacing = 2
+            $0.spacing = layout.lineSpacing
             $0.alignment = .leading
         }
 
-        let rowStack = UIStackView(arrangedSubviews: [iconView, textStack]).then {
+        rowStack.do {
+            $0.addArrangedSubview(iconView)
+            $0.addArrangedSubview(textStack)
             $0.axis = .horizontal
             $0.alignment = .center
-            $0.spacing = FilaUI.Spacing.medium
+            $0.spacing = layout.itemSpacing
         }
         contentView.addSubview(rowStack)
         applyContentSizeCategory()
 
         iconView.snp.makeConstraints { make in
-            make.size.equalTo(FilaUI.IconSize.file)
+            make.size.equalTo(layout.iconSize)
         }
         linkBadge.snp.makeConstraints { make in
             // The arrow sits in the artwork's bottom-left corner, so scaling the
@@ -151,11 +152,11 @@ class IconRowCell: UICollectionViewListCell {
             make.leading.bottom.equalTo(iconView)
         }
         favoriteBadge.snp.makeConstraints { make in
-            make.size.equalTo(Self.badgeSize)
+            make.size.equalTo(layout.badgeSize)
             make.leading.bottom.equalTo(iconView)
         }
         readOnlyBadge.snp.makeConstraints { make in
-            make.size.equalTo(Self.badgeSize)
+            make.size.equalTo(layout.badgeSize)
             make.leading.bottom.equalTo(iconView)
         }
         appBadge.snp.makeConstraints { make in
@@ -164,7 +165,8 @@ class IconRowCell: UICollectionViewListCell {
             make.trailing.bottom.equalTo(iconView)
         }
         rowStack.snp.makeConstraints { make in
-            make.top.bottom.equalToSuperview().inset(FilaUI.Spacing.small)
+            make.top.bottom.equalToSuperview().inset(layout.verticalPadding)
+            make.height.greaterThanOrEqualTo(layout.minimumHeight - 2 * layout.verticalPadding)
             contentLeading = make.leading.equalTo(contentView.layoutMarginsGuide).constraint
             contentTrailing = make.trailing.equalTo(contentView.layoutMarginsGuide).constraint
         }
@@ -175,6 +177,30 @@ class IconRowCell: UICollectionViewListCell {
         }
         isAccessibilityElement = true
         accessibilityTraits = .button
+    }
+
+    override func layoutSubviews() {
+        updateListMargins()
+        super.layoutSubviews()
+    }
+
+    private func applyLayout(_ next: FileListLayout) {
+        guard layout != next else { return }
+        layout = next
+        nameLabel.font = .preferredFont(forTextStyle: layout.compact ? .subheadline : .body)
+        detailLabel.font = .preferredFont(forTextStyle: layout.compact ? .caption2 : .footnote)
+        textStack.spacing = layout.lineSpacing
+        rowStack.spacing = layout.itemSpacing
+        iconView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: layout.compact ? 16 : FilaUI.IconSize.inline)
+        iconView.snp.updateConstraints { $0.size.equalTo(layout.iconSize) }
+        for badge in [favoriteBadge, readOnlyBadge] {
+            badge.snp.updateConstraints { $0.size.equalTo(layout.badgeSize) }
+        }
+        appBadge.layer.cornerRadius = layout.compact ? 3 : 4
+        rowStack.snp.updateConstraints { make in
+            make.top.bottom.equalToSuperview().inset(layout.verticalPadding)
+            make.height.greaterThanOrEqualTo(layout.minimumHeight - 2 * layout.verticalPadding)
+        }
     }
 
     func setHorizontalContentInsets(leading: CGFloat, trailing: CGFloat) {
@@ -202,7 +228,9 @@ class IconRowCell: UICollectionViewListCell {
         nameColor: UIColor = .label,
         tintColor: UIColor = .secondaryLabel,
         highlight: String? = nil,
+        compact: Bool = false,
     ) {
+        applyLayout(FileListLayout(compact: compact))
         nameLabel.textColor = nameColor
         let visibleName = FilePresentation.visibleName(name)
         // A search hit tints the part that matched, the way a mention is
@@ -304,7 +332,7 @@ class IconRowCell: UICollectionViewListCell {
         }
     }
 
-    func configure(_ node: FileNode, decoration: FolderDecoration? = nil) {
+    func configure(_ node: FileNode, decoration: FolderDecoration? = nil, compact: Bool = false) {
         let presentation = node.kind == .directory ? decoration : nil
         let image = FilePresentation.image(for: node)
         let name = presentation?.name ?? node.name
@@ -318,6 +346,7 @@ class IconRowCell: UICollectionViewListCell {
             detail: FilePresentation.visibleName(detail),
             image: image,
             nameColor: presentation == nil ? .label : .systemBrown,
+            compact: compact,
         )
         detailLabel.isHidden = false
         linkBadge.isHidden = node.kind != .symbolicLink

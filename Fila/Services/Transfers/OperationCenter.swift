@@ -55,7 +55,7 @@ final class OperationCenter: ObservableObject {
 
     private var daemonTasks: [UUID: Breadcrumb] = [:]
     private var backgroundTime: UIBackgroundTaskIdentifier = .invalid
-    private var deliveryJobs: [UUID: LocalJobID] = [:]
+    private var childJobs: [UUID: LocalJobID] = [:]
 
     private final class PendingConflict {
         let prompt: FileDelivery.Conflict
@@ -100,47 +100,81 @@ final class OperationCenter: ObservableObject {
         begin(request, kind: .move, subtitle: Self.describe(paths, destination: destination))
     }
 
-    /// Capture the identities before starting the delete so success can offer
-    /// Put Back. Failures and cancellations discard this offer with the row.
-    func trash(
-        _ paths: [String],
-        feedback: Feedback = .automatic,
-        started: ((LocalJobID) -> Void)? = nil,
-    ) async throws -> FilaFailure {
-        let identity = UUID()
-        var recorded: [String] = []
+    let removals = RemovalBatch()
+
+    func prepareDelete(
+        _ paths: [String], useTrash: Bool, inTrash: Bool, selection: [String: RemovalIdentity]?,
+    ) async throws -> (request: JobRequest, canUndo: Bool) {
+        var sources: [String] = []
+        var items: [RemovalIdentity] = []
+        var canUndo = useTrash
         for path in paths {
-            guard let details = try? await session.perform(retryOnDisconnect: true, {
-                try await $0.details(of: path)
-            }) else { continue }
-            // Same-volume hard links cannot carry an independent origin note.
-            guard details.node.kind == .directory || details.node.linkCount == 1 else { continue }
-            recorded.append(details.path)
-        }
-        let undo = recorded.isEmpty || recorded.count != paths.count
-            ? nil
-            : Undo(title: String(localized: "Put Back")) { [weak self] in
-                try await self?.putBack(recorded, identity: identity)
+            try Task.checkCancellation()
+            let details = try await session.perform(retryOnDisconnect: true) { try await $0.details(of: path) }
+            if let selection, selection[path]?.matchesSelection(details.node) != true {
+                throw FilaFailure(errno: ESTALE, path: path)
             }
-        let tags = FileTagStore.shared
-        let tracked = recorded.map { ($0, tags.indexedItems(under: $0)) }.filter { !$0.1.isEmpty }
-        let result = try await awaitJob(
-            JobRequest(kind: .delete, sources: paths, useTrash: true, trashID: identity),
-            kind: .trash,
-            subtitle: Self.describe(paths),
-            undo: undo,
-            feedback: feedback,
-            started: started,
-        )
-        if !tracked.isEmpty {
-            await indexTaggedTrash(tracked, job: identity)
+            sources.append(details.path)
+            items.append(RemovalIdentity(details.node))
+            if details.node.kind != .directory, details.node.linkCount != 1 { canUndo = false }
         }
-        return result
+        var request = JobRequest(kind: .delete, sources: sources, useTrash: useTrash, trashID: useTrash ? UUID() : nil)
+        request.removal = RemovalSnapshot(items: items, inTrash: inTrash)
+        return (request, canUndo)
     }
 
-    /// `removefile(3)`. There is nothing left to put back, so there is no undo.
-    func deletePermanently(_ paths: [String]) {
-        begin(JobRequest(kind: .delete, sources: paths), kind: .delete, subtitle: Self.describe(paths))
+    func awaitRemoval(
+        _ request: JobRequest, selection: [String: RemovalIdentity]?, prepared: @escaping (JobRequest) -> Void,
+    ) async throws {
+        let identity = UUID()
+        let kind: Kind = request.kind == .restore ? .restore : (request.useTrash ? .trash : .delete)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            run(
+                identity: identity, kind: kind, title: kind.runningTitle, subtitle: Self.describe(request.sources),
+                affected: Self.affectedDirectories(for: request), affectedRecentPaths: request.sources,
+                feedback: .successOnly,
+                whenFinished: { failure in
+                    if failure.code == .success { continuation.resume() }
+                    else { continuation.resume(throwing: failure) }
+                },
+            ) { [self] _ in
+                if request.kind == .restore {
+                    try await putBack(trashed: request.sources, selection: selection, operation: identity)
+                } else if request.useTrash {
+                    let checked = try await prepareDelete(request.sources, useTrash: true, inTrash: false, selection: selection)
+                    prepared(checked.request)
+                    try await trash(checked.request, canUndo: checked.canUndo, operation: identity)
+                } else {
+                    guard request.removal != nil else { throw FilaFailure(code: .invalidRequest) }
+                    let outcome = try await awaitChildJob(request, operation: identity)
+                    guard outcome.code == .success else { throw outcome }
+                }
+            }
+        }
+    }
+
+    private func trash(_ request: JobRequest, canUndo: Bool, operation: UUID) async throws {
+        let origins = request.sources
+        let tags = FileTagStore.shared
+        let tracked = origins.map { ($0, tags.indexedItems(under: $0)) }.filter { !$0.1.isEmpty }
+        let outcome = try await awaitChildJob(request, operation: operation)
+        if let batch = request.trashID {
+            if !tracked.isEmpty { await indexTaggedTrash(tracked, job: batch) }
+            if canUndo, outcome.code == .success, let index = operations.firstIndex(where: { $0.id == operation }) {
+                operations[index].undo = Undo(title: String(localized: "Put Back")) { [weak self] id in
+                    try await self?.putBack(origins, identity: batch, operation: id)
+                }
+            }
+        }
+        guard outcome.code == .success else { throw outcome }
+    }
+
+    func restored(from source: String, to target: String, operation: UUID) {
+        RecentDirectoryCache.shared.invalidate([source, target])
+        let parent = (target as NSString).deletingLastPathComponent
+        if let index = operations.firstIndex(where: { $0.id == operation }), !operations[index].affected.contains(parent) {
+            operations[index].affected.append(parent)
+        }
     }
 
     /// Starts a job and adds its row. Throws only if the daemon refused to
@@ -211,7 +245,8 @@ final class OperationCenter: ObservableObject {
 
     @discardableResult
     private func startTrackedJob(
-        _ request: JobRequest, identity: UUID, persistent: Bool, register: (LocalJobID) -> JobTracker.Handler,
+        _ request: JobRequest, identity: UUID, persistent: Bool, isDelivery: Bool = false,
+        register: (LocalJobID) -> JobTracker.Handler,
     ) async throws -> LocalJobID {
         let hello = await session.ready()
         guard persistent, hello.isPrivileged, request.kind.persistsAcrossDisconnect else {
@@ -228,6 +263,11 @@ final class OperationCenter: ObservableObject {
         let taskID = UUID()
         var submitted = request
         submitted.taskID = taskID
+        submitted.notification = JobNotification(
+            operationID: identity, subject: String(localized: "Tasks"), completedTitle: kind.completionTitle,
+            failedTitle: String(localized: "Operation Failed"), skippedTitle: String(localized: "Some Items Were Not Extracted"),
+            isDelivery: isDelivery,
+        )
         daemonTasks[identity] = Breadcrumb(
             id: identity, kind: kind.rawValue, title: kind.runningTitle,
             subtitle: Self.describe(request.sources, destination: request.destination), taskID: taskID,
@@ -318,7 +358,7 @@ final class OperationCenter: ObservableObject {
             kind: .rename,
             subtitle: Self.describe([path], destination: destination),
             affected: [directory, (destination as NSString).deletingLastPathComponent],
-            undo: Undo(title: String(localized: "Undo")) { [weak self] in
+            undo: Undo(title: String(localized: "Undo")) { [weak self] _ in
                 try await self?.session.perform { try await $0.rename(destination, to: path, exclusive: true) }
                 RecentDirectoryCache.shared.invalidate([path, destination])
             },
@@ -369,6 +409,7 @@ final class OperationCenter: ObservableObject {
         subtitle: String,
         logSubject: String? = nil,
         affected: [String],
+        affectedRecentPaths: [String] = [],
         undo: Undo? = nil,
         feedback: Feedback = .automatic,
         whenFinished: ((FilaFailure) -> Void)? = nil,
@@ -387,6 +428,7 @@ final class OperationCenter: ObservableObject {
             logSubject: logSubject,
             state: .running(nil),
             affected: affected,
+            affectedRecentPaths: affectedRecentPaths,
             control: nil,
             undo: undo,
             feedback: feedback,
@@ -438,26 +480,37 @@ final class OperationCenter: ObservableObject {
     }
 
     func awaitDeliveryJob(_ request: JobRequest, operation identity: UUID, partOfBatch: Bool = false) async throws -> FilaFailure {
+        let tags = taggedSources(for: request)
+        let outcome = try await awaitChildJob(request, operation: identity, persistent: !partOfBatch)
+        if request.kind == .move {
+            RecentDirectoryCache.shared.invalidate(Self.affectedRecentPaths(for: request) + [outcome.path].compactMap { $0 })
+        }
+        indexDelivery(request, outcome: outcome, tagged: tags)
+        return outcome
+    }
+
+    func awaitChildJob(_ request: JobRequest, operation identity: UUID, persistent: Bool = false) async throws -> FilaFailure {
         try Task.checkCancellation()
         if let index = operations.firstIndex(where: { $0.id == identity }), operations[index].progress?.isCommitting == true {
             operations[index].state = .running(nil)
         }
-        let tags = taggedSources(for: request)
-        let outcome = try await withTaskCancellationHandler {
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<FilaFailure, Error>) in
                 Task { [self] in
                     do {
-                        guard !deliveryIsCancelled(identity) else { throw CancellationError() }
-                        try await startTrackedJob(request, identity: identity, persistent: !partOfBatch) { identifier in
-                            deliveryJobs[identity] = identifier
+                        guard !parentIsCancelled(identity) else { throw CancellationError() }
+                        try await startTrackedJob(request, identity: identity, persistent: persistent, isDelivery: persistent) { identifier in
+                            childJobs[identity] = identifier
                             return { [weak self] event in
                                 switch event {
                                 case let .progress(progress):
                                     self?.report(identity, progress: progress)
                                 case let .completed(failure, _):
-                                    self?.daemonTasks[identity] = nil
-                                    self?.writeBreadcrumb()
-                                    self?.deliveryJobs[identity] = nil
+                                    if request.needsConflictChoice(failure) {
+                                        self?.daemonTasks[identity] = nil
+                                        self?.writeBreadcrumb()
+                                    }
+                                    self?.childJobs[identity] = nil
                                     if failure.systemError == ECONNRESET {
                                         continuation.resume(throwing: failure)
                                     } else {
@@ -466,8 +519,8 @@ final class OperationCenter: ObservableObject {
                                 }
                             }
                         }
-                        if deliveryIsCancelled(identity) {
-                            await stopDeliveryJob(identity)
+                        if parentIsCancelled(identity) {
+                            await stopChildJob(identity)
                         }
                     } catch {
                         continuation.resume(throwing: error)
@@ -475,13 +528,8 @@ final class OperationCenter: ObservableObject {
                 }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in await self?.stopDeliveryJob(identity) }
+            Task { @MainActor [weak self] in await self?.stopChildJob(identity) }
         }
-        if request.kind == .move {
-            RecentDirectoryCache.shared.invalidate(Self.affectedRecentPaths(for: request) + [outcome.path].compactMap { $0 })
-        }
-        indexDelivery(request, outcome: outcome, tagged: tags)
-        return outcome
     }
 
     private func taggedSources(for request: JobRequest) -> [String: [IndexedTagItem]] {
@@ -509,15 +557,15 @@ final class OperationCenter: ObservableObject {
         }
     }
 
-    private func deliveryIsCancelled(_ identity: UUID) -> Bool {
+    private func parentIsCancelled(_ identity: UUID) -> Bool {
         guard let operation = operations.first(where: { $0.id == identity }), case let .task(task) = operation.control else { return true }
         return task.isCancelled
     }
 
-    private func stopDeliveryJob(_ identity: UUID) async {
-        guard let identifier = deliveryJobs[identity] else { return }
+    private func stopChildJob(_ identity: UUID) async {
+        guard let identifier = childJobs[identity] else { return }
         try? await session.perform { access in
-            guard deliveryJobs[identity] == identifier else { return }
+            guard childJobs[identity] == identifier else { return }
             try await access.cancelJob(identifier)
         }
     }
@@ -620,12 +668,14 @@ final class OperationCenter: ObservableObject {
               let undo = operations[index].undo else { return }
         operations[index].undo = nil
         changed()
+        let identity = UUID()
         run(
-            kind: operation.kind,
+            identity: identity,
+            kind: operation.kind == .trash ? .restore : operation.kind,
             title: undo.title,
             subtitle: operation.subtitle,
             affected: operation.affected,
-        ) { _ in try await undo.perform() }
+        ) { _ in try await undo.perform(identity) }
     }
 
     func clearFinished() {
@@ -654,7 +704,7 @@ final class OperationCenter: ObservableObject {
     private func finish(_ identity: UUID, _ failure: FilaFailure, skipped: Int64 = 0) {
         guard let index = operations.firstIndex(where: { $0.id == identity }),
               operations[index].isRunning else { return }
-        let taskID = daemonTasks.removeValue(forKey: identity)?.taskID
+        let handledByDaemon = daemonTasks.removeValue(forKey: identity) != nil
         minimizedOperations.remove(identity)
         operations[index].state = .finished(failure)
         operations[index].skippedItems = skipped
@@ -691,7 +741,7 @@ final class OperationCenter: ObservableObject {
             object: finished.affected,
             userInfo: ["kind": finished.kind.rawValue],
         )
-        TaskNotifications.shared.notifyCompletion(of: finished, taskID: taskID)
+        if !handledByDaemon { TaskNotifications.shared.notifyCompletion(of: finished) }
         announce(finished)
         changed()
         writeBreadcrumb()
@@ -758,9 +808,9 @@ final class OperationCenter: ObservableObject {
     }
 
     private func changed() {
-        let active = operations.contains { $0.isRunning && $0.kind.canReopen }
+        let active = operations.contains { $0.showsInPanel }
         if active, backgroundTime == .invalid {
-            backgroundTime = UIApplication.shared.beginBackgroundTask(withName: "com.mlgm.fila.tasks") { [weak self] in
+            backgroundTime = UIApplication.shared.beginBackgroundTask(withName: "\(Bundle.main.bundleIdentifier ?? "Fila").tasks") { [weak self] in
                 self?.endBackgroundTime()
             }
         } else if !active {
@@ -893,7 +943,7 @@ final class OperationCenter: ObservableObject {
         if let index = operations.firstIndex(where: { $0.id == identity }), case .job = operations[index].control {
             operations[index].control = nil
         }
-        deliveryJobs[identity] = nil
+        childJobs[identity] = nil
         Task { [self] in
             while daemonTasks[identity]?.taskID == key {
                 do {
@@ -902,8 +952,8 @@ final class OperationCenter: ObservableObject {
                         guard let index = operations.firstIndex(where: { $0.id == identity && $0.isRunning }) else { return { _ in } }
                         let request = JobRequest(kind: snapshot.kind, sources: snapshot.sources, destination: snapshot.destination)
                         if case .task = operations[index].control {
-                            deliveryJobs[identity] = identifier
-                            if deliveryIsCancelled(identity) { Task { await self.stopDeliveryJob(identity) } }
+                            childJobs[identity] = identifier
+                            if parentIsCancelled(identity) { Task { await self.stopChildJob(identity) } }
                         } else {
                             operations[index].control = identifier.map(Control.job)
                         }

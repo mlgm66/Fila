@@ -8,9 +8,10 @@ import Foundation
 extension OperationCenter {
     /// The job identity and canonical origin survive cross-volume copying.
     /// Matching both keeps an old Undo from picking up a later deletion.
-    func putBack(_ origins: [String], identity: UUID) async throws {
+    func putBack(_ origins: [String], identity: UUID, operation: UUID) async throws {
         var byVolume: [String: [String]] = [:]
         for origin in origins {
+            try Task.checkCancellation()
             let directory = (origin as NSString).deletingLastPathComponent
             let volume = try await session.perform(retryOnDisconnect: true) {
                 try await $0.volumeInfo(for: directory)
@@ -21,7 +22,7 @@ extension OperationCenter {
             let found = try await locate(group, identity: identity, inTrashOf: mountPoint)
             for origin in group {
                 guard let source = found[origin] else { throw FilaFailure(code: .notFound, path: origin) }
-                try await restore(source, to: origin, identity: identity)
+                try await restore(source, to: origin, identity: identity, operation: operation)
             }
         }
     }
@@ -76,64 +77,38 @@ extension OperationCenter {
         return found
     }
 
-    /// Put Back from inside the trash: each item goes to the path the job
-    /// wrote on it (`FilaTrash.originAttribute`), and the note comes off once
-    /// it is home. An item without the note fails with `ENOATTR` naming it —
-    /// the daemon's own answer for a missing attribute, kept distinct from a
-    /// link that dropped so the app does not call a disconnect "no record".
-    ///
-    /// `started` receives each restore in turn: the items go home one at a
-    /// time, and a cross-volume one is a whole copy of the file.
-    func putBack(trashed paths: [String], started: ((LocalJobID) -> Void)? = nil) async throws {
-        // One item's refusal is no reason to leave the rest in the trash: every
-        // item is tried, and the first refusal is what the caller hears about.
-        // A Cancel is not a refusal — it stops the items still waiting too.
-        var firstFailure: Error?
-        for path in paths {
-            do {
-                let data = try await session.perform(retryOnDisconnect: true) {
-                    try await $0.extendedAttribute(FilaTrash.originAttribute, at: path)
-                }
-                guard let origin = String(data: data, encoding: .utf8), origin.hasPrefix("/") else {
-                    throw FilaFailure(code: .operationFailed, systemError: ENOATTR, path: path)
-                }
-                try await restore(path, to: origin, started: started)
-            } catch let failure as FilaFailure where failure.code == .cancelled {
-                // A refusal before the Cancel still has to be heard.
-                throw firstFailure ?? failure
-            } catch {
-                if firstFailure == nil {
-                    firstFailure = error
-                }
+    func putBack(trashed paths: [String], selection: [String: RemovalIdentity]?, operation: UUID) async throws {
+        try await RemovalBatch.restore(paths) { path in
+            let data = try await session.perform(retryOnDisconnect: true) {
+                try await $0.extendedAttribute(FilaTrash.originAttribute, at: path)
             }
-        }
-        if let firstFailure {
-            throw firstFailure
+            guard let origin = String(data: data, encoding: .utf8), origin.hasPrefix("/"), !origin.utf8.contains(0) else {
+                throw FilaFailure(code: .operationFailed, systemError: ENOATTR, path: path)
+            }
+            try await restore(path, to: origin, selection: selection, operation: operation)
         }
     }
 
     private func restore(
-        _ path: String,
-        to original: String,
-        identity: UUID? = nil,
-        started: ((LocalJobID) -> Void)? = nil,
+        _ path: String, to original: String, identity: UUID? = nil,
+        selection: [String: RemovalIdentity]? = nil, operation: UUID,
     ) async throws {
+        try Task.checkCancellation()
+        let details = try await session.perform(retryOnDisconnect: true) { try await $0.details(of: path) }
+        if let selection, selection[path]?.matchesSelection(details.node) != true {
+            throw FilaFailure(errno: ESTALE, path: path)
+        }
         let tags = FileTagStore.shared
         let originals = tags.indexedItems(under: path)
-        let outcome = try await awaitJob(
-            JobRequest(
-                kind: .restore,
-                sources: [path],
-                destination: (original as NSString).deletingLastPathComponent,
-                trashID: identity,
-            ),
-            kind: .move,
-            subtitle: Self.describe([path], destination: original),
-            feedback: .silent,
-            started: started,
+        var request = JobRequest(
+            kind: .restore, sources: [details.path], destination: (original as NSString).deletingLastPathComponent,
+            trashID: identity,
         )
+        request.removal = RemovalSnapshot(items: [RemovalIdentity(details.node)], inTrash: true, origin: original)
+        let outcome = try await awaitChildJob(request, operation: operation)
         guard outcome.code == .success else { throw outcome }
         tags.relocated(from: path, to: original, items: originals)
+        restored(from: path, to: original, operation: operation)
     }
 
     private static func join(_ directory: String, _ name: String) -> String {

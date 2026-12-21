@@ -71,7 +71,7 @@
         /// so the badge never promises a copy the drop then declines. `types`
         /// narrows what counts (the music library takes the formats it imports).
         @MainActor
-        public static func proposal(for session: UIDropSession, into folder: FileReference?, types: [UTType] = [.data]) -> UIDropOperation {
+        public static func proposal(for session: UIDropSession, into folder: FileReference?, types: [UTType] = [.data, .directory]) -> UIDropOperation {
             let accepted = session.items.contains { item in
                 if let file = item.localObject as? FileReference {
                     if let folder, file.isAlreadyIn(folder) {

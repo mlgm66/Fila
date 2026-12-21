@@ -111,10 +111,10 @@ chmod 0644 "$installed_plist"
 
 bash "$(dirname "$0")/sign-frameworks.sh" "$installed_app"
 ldid -S"$app_entitlements" -Cadhoc "$installed_app/$app_executable"
-# The helper is signed like the daemon: it is the daemon's child, runs as root
-# and writes wherever the job says, so it needs the same freedom from the
-# sandbox and the same platform status for AMFI to let it exec.
-ldid -S"$daemon_entitlements" -Cadhoc "$installed_daemon"
+cp "$daemon_entitlements" "$daemon_signed_entitlements"
+/usr/libexec/PlistBuddy -c "Add :com.apple.private.usernotifications.bundle-identifiers array" \
+    -c "Add :com.apple.private.usernotifications.bundle-identifiers:0 string $bundle_identifier" "$daemon_signed_entitlements"
+ldid -S"$daemon_signed_entitlements" -Cadhoc "$installed_daemon"
 ldid -S"$daemon_entitlements" -Cadhoc "$installed_helper"
 ldid -e "$installed_app/$app_executable" >"$app_signed_entitlements"
 ldid -e "$installed_daemon" >"$daemon_signed_entitlements"

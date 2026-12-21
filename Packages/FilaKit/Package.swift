@@ -323,6 +323,11 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)],
         ),
 
+        .testTarget(
+            name: "FilaBackendUITests",
+            dependencies: ["FilaBackendUI"],
+            swiftSettings: [.swiftLanguageMode(.v5)],
+        ),
         .target(name: "FilaTestSupport", path: "Tests/Support", swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(
             name: "FilaFileOpsTests",

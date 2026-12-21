@@ -129,7 +129,9 @@ final class ArchiveExtractionDestination {
                 // rename removes it, and the less privileged user must not be
                 // able to write into a tree while it is being removed.
                 let defaults = AttributeChange.newItemDefaults
-                try filaCheck(published) { fchown(workspace, defaults.ownerID ?? geteuid(), defaults.groupID ?? getegid()) }
+                if let uid = defaults.ownerID, let gid = defaults.groupID {
+                    try filaCheck(published) { fchown(workspace, uid, gid) }
+                }
                 try filaCheck(published) { fchmod(workspace, defaults.mode ?? 0o777) }
             }
             return

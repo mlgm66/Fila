@@ -31,8 +31,7 @@ final class VideoPlaybackView: UIView {
         addSubview(surface)
         addSubview(controls)
         surface.snp.makeConstraints { make in
-            make.top.equalTo(safeAreaLayoutGuide)
-            make.leading.trailing.equalToSuperview()
+            make.top.leading.trailing.equalTo(safeAreaLayoutGuide)
             make.bottom.equalTo(controls.snp.top)
         }
         controls.snp.makeConstraints { make in

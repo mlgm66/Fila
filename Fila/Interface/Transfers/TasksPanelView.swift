@@ -223,7 +223,7 @@ final class TasksPanelView: UIControl {
     }
 
     private func refresh() {
-        let active = operations.operations.filter { $0.isRunning && $0.kind.canReopen }
+        let active = operations.operations.filter { $0.showsInPanel }
         guard !suppressVisibility, let primary = active.first else {
             cancelPendingReveal()
             setPanelVisible(false)
@@ -284,11 +284,11 @@ final class TasksPanelView: UIControl {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             revealWork = nil
-            let active = operations.operations.contains { $0.isRunning && $0.kind.canReopen }
+            let active = operations.operations.contains { $0.showsInPanel }
             guard !suppressVisibility, active else { return }
             if operations.operations.contains(where: { operation in
                 guard case .running = operation.state else { return false }
-                return operation.kind.canReopen && (operation.feedback != .silent || operation.isDelivery)
+                return operation.kind.canNotify && (operation.feedback != .silent || operation.isDelivery)
             }) {
                 TaskNotifications.shared.requestAuthorizationIfNeeded()
             }

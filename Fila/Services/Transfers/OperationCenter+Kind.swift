@@ -7,6 +7,7 @@ extension OperationCenter.Kind {
         case .copy: String(localized: "Copying…")
         case .move: String(localized: "Moving…")
         case .trash: String(localized: "Moving to Trash…")
+        case .restore: String(localized: "Put Back")
         case .delete: String(localized: "Deleting…")
         case .compress: String(localized: "Compressing…")
         case .extract: String(localized: "Extracting…")
@@ -24,6 +25,7 @@ extension OperationCenter.Kind {
         case .copy: String(localized: "Copied")
         case .move: String(localized: "Moved")
         case .trash: String(localized: "Moved to Trash")
+        case .restore: String(localized: "Put Back")
         case .delete: String(localized: "Deleted")
         case .compress: String(localized: "Compressed")
         case .extract: String(localized: "Extracted")
@@ -43,6 +45,7 @@ extension OperationCenter.Kind {
         case .copy: "doc.on.doc"
         case .move: "arrow.right.doc.on.clipboard"
         case .trash: "trash"
+        case .restore: "arrow.uturn.backward"
         case .delete: "trash"
         case .compress: "doc.zipper"
         case .extract: "arrow.down.to.line"

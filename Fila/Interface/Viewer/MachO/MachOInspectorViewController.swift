@@ -69,7 +69,10 @@ final class MachOInspectorViewController: TabContentViewController, PreviewPrepa
         }
         buildDataSource()
         view.addSubview(table)
-        table.snp.makeConstraints { $0.edges.equalToSuperview() }
+        table.snp.makeConstraints { make in
+            make.top.bottom.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
+        }
         reload()
     }
 

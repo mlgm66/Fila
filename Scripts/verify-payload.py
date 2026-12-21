@@ -96,8 +96,11 @@ def main():
             binary(library, {}, folder_minimum)
         for framework in folder.glob("*.framework"):
             binary(framework / framework.stem, {}, folder_minimum)
-    for path in sys.argv[4:]:
-        binary(Path(path), plistlib.loads((ROOT / "Packaging/Filad.entitlements").read_bytes()), minimum)
+    if kind == "deb":
+        helper = plistlib.loads((ROOT / "Packaging/Filad.entitlements").read_bytes())
+        daemon = {**helper, "com.apple.private.usernotifications.bundle-identifiers": [info["CFBundleIdentifier"]]}
+        binary(Path(sys.argv[4]), daemon, minimum)
+        binary(Path(sys.argv[5]), helper, minimum)
     print("Verified device platform, build number, signatures and exact entitlements.")
 
 

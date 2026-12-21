@@ -398,6 +398,11 @@ private final class TextFieldCell: UICollectionViewListCell {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func layoutSubviews() {
+        updateListMargins()
+        super.layoutSubviews()
+    }
+
     func configure(text: String, placeholder: String, suffix: String, onChange: @escaping (String) -> Void) {
         field.text = text
         field.placeholder = placeholder

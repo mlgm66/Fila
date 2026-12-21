@@ -3,6 +3,28 @@ import FilaProtocol
 import Foundation
 
 public extension FileOperations {
+    /// 提供方只在回调期间开放目录；在应用独占的工作区内按新文件暂存。
+    package func stageProviderDirectory(at source: String, to destination: String) throws {
+        let source = try FilaPath.canonical(source)
+        let target = try resolveForWrite(destination)
+        guard let writableRoot, FilaPath.directory(of: target) == writableRoot,
+              source != target, !FilaGuard.isAncestor(source, of: target)
+        else { throw FilaFailure(errno: EINVAL, path: target) }
+        var before = stat()
+        try filaCheck(source) { lstat(source, &before) }
+        guard before.st_mode & S_IFMT == S_IFDIR else { throw FilaFailure(errno: ENOTDIR, path: source) }
+        var current = stat()
+        if lstat(target, &current) == 0 { throw FilaFailure(errno: EEXIST, path: target) }
+        guard errno == ENOENT else { throw FilaFailure(errno: errno, path: target) }
+        let temporary = FilaPath.join(writableRoot, ".fila-provider-" + UUID().uuidString)
+        try FileManager.default.copyItem(atPath: source, toPath: temporary)
+        try filaCheck(source) { lstat(source, &current) }
+        guard FileVersion(before) == FileVersion(current) else { throw FilaFailure(errno: ESTALE, path: source) }
+        try filaCheck(target) { lstat(temporary, &current) }
+        guard current.st_mode & S_IFMT == S_IFDIR else { throw FilaFailure(errno: ESTALE, path: target) }
+        try rename(temporary, to: target, exclusive: true)
+    }
+
     /// `clonefile(2)` on the same volume, `copyfile(3)` across one. Exclusive
     /// and never through a link, like every other write here.
     func copyRegularFile(at source: String, to destination: String) throws {

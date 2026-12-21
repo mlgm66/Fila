@@ -23,6 +23,7 @@ enum FailureText {
     /// On a jailbroken filesystem "Operation not permitted" as root almost
     /// always means an immutable flag, and that is only readable as words.
     static func summary(for failure: FilaFailure) -> String {
+        if failure.systemError == ESTALE { return FailureMessage.text(for: failure) }
         var parts: [String] = []
         switch failure.code {
         case .protectedPath:

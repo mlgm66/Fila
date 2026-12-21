@@ -16,6 +16,22 @@
                 xpc_dictionary_set_string(request, FilaWireKey.destination, destination)
             }
             if let taskID { xpc_dictionary_set_string(request, FilaWireKey.taskID, taskID.uuidString) }
+            if let removal {
+                let data = (try? JSONEncoder().encode(removal)) ?? Data()
+                data.withUnsafeBytes {
+                    xpc_dictionary_set_data(request, FilaWireKey.removal, $0.baseAddress, $0.count)
+                }
+            }
+            if let notification {
+                let notice = xpc_dictionary_create(nil, nil, 0)
+                xpc_dictionary_set_string(notice, "id", notification.operationID.uuidString)
+                xpc_dictionary_set_string(notice, "subject", notification.subject)
+                xpc_dictionary_set_string(notice, "completed", notification.completedTitle)
+                xpc_dictionary_set_string(notice, "failed", notification.failedTitle)
+                xpc_dictionary_set_string(notice, "skipped", notification.skippedTitle)
+                xpc_dictionary_set_bool(notice, "delivery", notification.isDelivery)
+                xpc_dictionary_set_value(request, FilaWireKey.notification, notice)
+            }
             xpc_dictionary_set_bool(request, FilaWireKey.useTrash, useTrash)
             if let trashID {
                 xpc_dictionary_set_string(request, FilaWireKey.trashID, trashID.uuidString)
@@ -67,6 +83,28 @@
                 query: SearchQuery(decoding: request),
                 archive: ArchiveOptions(decoding: request),
             )
+            if xpc_dictionary_get_value(request, FilaWireKey.removal) != nil {
+                var length = 0
+                guard let bytes = xpc_dictionary_get_data(request, FilaWireKey.removal, &length), length > 0,
+                      let snapshot = try? JSONDecoder().decode(RemovalSnapshot.self, from: Data(bytes: bytes, count: length)),
+                      snapshot.validates(self) else { return nil }
+                removal = snapshot
+            }
+            if let notice = xpc_dictionary_get_value(request, FilaWireKey.notification) {
+                guard taskID != nil, xpc_get_type(notice) == FilaXPC.typeDictionary,
+                      let id = xpc_dictionary_get_string(notice, "id"), let operationID = UUID(uuidString: String(cString: id)),
+                      let subject = xpc_dictionary_get_string(notice, "subject"),
+                      let completed = xpc_dictionary_get_string(notice, "completed"),
+                      let failed = xpc_dictionary_get_string(notice, "failed"),
+                      let skipped = xpc_dictionary_get_string(notice, "skipped"),
+                      let delivery = xpc_dictionary_get_value(notice, "delivery"), xpc_get_type(delivery) == FilaXPC.typeBool,
+                      [subject, completed, failed, skipped].allSatisfy({ (1 ... 512).contains(strnlen($0, 513)) })
+                else { return nil }
+                notification = JobNotification(
+                    operationID: operationID, subject: String(cString: subject), completedTitle: String(cString: completed),
+                    failedTitle: String(cString: failed), skippedTitle: String(cString: skipped), isDelivery: xpc_bool_get_value(delivery),
+                )
+            }
         }
     }
 

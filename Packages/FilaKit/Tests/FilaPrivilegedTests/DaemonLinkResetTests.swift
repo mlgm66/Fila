@@ -21,6 +21,26 @@
     @Suite("Daemon link resets")
     struct DaemonLinkResetTests {
         @Test
+        func visibilityDoesNotOpenOrReplaceConnection() async throws {
+            let service = DaemonFileService(streams: FileEventStreams())
+            for foreground in [true, false, true] {
+                await withCheckedContinuation { done in
+                    service.setAppForeground(foreground) { done.resume() }
+                }
+            }
+            try service.queue.sync {
+                let link = try service.activeConnection()
+                #expect(link.generation == 1)
+                service.setAppForeground(false) {}
+                #expect(try service.activeConnection().connection === link.connection)
+                service.invalidate(generation: link.generation)
+                let next = try service.activeConnection()
+                #expect(next.generation == 2)
+                #expect(next.connection !== link.connection)
+            }
+        }
+
+        @Test
         func `A stale link's failure leaves its replacement alone`() throws {
             let service = DaemonFileService(streams: FileEventStreams())
             try service.queue.sync {

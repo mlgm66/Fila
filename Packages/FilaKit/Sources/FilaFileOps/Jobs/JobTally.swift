@@ -87,7 +87,7 @@ final class JobTally {
         guard failure == nil else { return }
         let code = Darwin.errno
         let errno = code == 0 ? EIO : code
-        failure = FilaFailure(errno: errno, path: filaFailsWriting(errno) ? destination ?? source : source)
+        failure = FilaFailure(errno: errno, path: filaCopyFailurePath(errno, source: source, destination: destination))
     }
 
     func recordFailure(_ failure: FilaFailure) {
@@ -124,10 +124,35 @@ final class JobTally {
     }
 }
 
-/// Whether a failed copy's `errno` can only be about the destination: the
-/// source is only ever read, and these refuse a write.
-func filaFailsWriting(_ code: Int32) -> Bool {
-    code == EROFS || code == ENOSPC || code == EDQUOT
+/// 复制失败时优先指出实际读写出错的一端。
+func filaCopyFailurePath(_ code: Int32, source: String?, destination: String?) -> String? {
+    guard let source, let destination else { return source ?? destination }
+    switch code {
+    case EROFS, ENOSPC, EDQUOT:
+        return destination
+    case EPERM, EACCES:
+        return access(source, R_OK) == 0 ? destination : source
+    default:
+        return source
+    }
+}
+
+/// 沙盒拒绝目录收尾的属主写入时，核对权限并补齐目录时间。
+private func finishCopiedDirectory(from source: String, to target: String) throws {
+    let input = try filaOpenDirectory(source)
+    defer { close(input) }
+    let output = try filaOpenDirectory(target)
+    defer { close(output) }
+    var original = stat()
+    var copied = stat()
+    try filaCheck(source) { fstat(input, &original) }
+    try filaCheck(target) { fstat(output, &copied) }
+    guard original.st_uid == copied.st_uid, copied.st_uid == geteuid(), original.st_gid == copied.st_gid,
+          original.st_mode == copied.st_mode, original.st_flags == copied.st_flags,
+          original.st_dev != copied.st_dev || original.st_ino != copied.st_ino
+    else { throw FilaFailure(errno: EPERM, path: target) }
+    try filaCheck(target) { fcopyfile(input, output, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR)) }
+    try filaCheck(target) { futimens(output, [original.st_atimespec, original.st_mtimespec]) }
 }
 
 /// `copyfile(3)`'s state callback: progress on the way past, and the one place
@@ -143,6 +168,16 @@ let filaCopyProgress: copyfile_callback_t = { what, stage, state, source, destin
 
     // An error stage stops the walk. Answering CONTINUE here is what turns a
     // partial copy into a reported success — see `JobTally.failure`.
+    if stage == COPYFILE_ERR, what == COPYFILE_RECURSE_DIR_CLEANUP, errno == EPERM,
+       geteuid() != 0, let source, let destination {
+        do {
+            try finishCopiedDirectory(from: String(cString: source), to: String(cString: destination))
+            return COPYFILE_CONTINUE
+        } catch {
+            tally.recordFailure(error as? FilaFailure ?? FilaFailure(errno: EIO))
+            return COPYFILE_QUIT
+        }
+    }
     if stage == COPYFILE_ERR || what == COPYFILE_RECURSE_ERROR {
         tally.recordCopyFailure(
             source: source.map { String(cString: $0) },

@@ -125,6 +125,9 @@ public final class FileJob: @unchecked Sendable {
     ) -> FilaFailure {
         let tally = JobTally(job: self, report: report)
         do {
+            if let removal = request.removal, !removal.validates(request) {
+                throw FilaFailure(code: .invalidRequest)
+            }
             if let conflict = request.folderConflict {
                 let outcome = try resolveFolderConflict(conflict, tally: tally)
                 tally.flush()
@@ -232,6 +235,17 @@ public final class FileJob: @unchecked Sendable {
             }
         }
 
+        if let removal = request.removal {
+            var checked = Set<String>()
+            for (source, item) in zip(sources, removal.items) {
+                if isCancelled { throw FilaFailure(code: .cancelled, path: source) }
+                if removal.inTrash, checked.insert(FilaPath.directory(of: source)).inserted {
+                    try requireTrashParent(of: source)
+                }
+                try requireRemovalIdentity(item, at: source)
+            }
+        }
+
         var targets: [String] = []
         if request.kind == .restore {
             targets = try sources.map { try restoreTarget(for: $0) }
@@ -261,6 +275,12 @@ public final class FileJob: @unchecked Sendable {
             tally.beginItem(source)
             if isCancelled {
                 throw FilaFailure(code: .cancelled, path: source)
+            }
+            if let snapshot = request.removal {
+                try requireRemovalIdentity(snapshot.items[index], at: source)
+                if request.kind == .restore, try restoreTarget(for: source) != targets[index] {
+                    throw FilaFailure(errno: ESTALE, path: source)
+                }
             }
             switch request.kind {
             case .copy: try copy(source, to: targets[index], overwrite: request.overwrite, tally: tally)
@@ -838,6 +858,24 @@ public final class FileJob: @unchecked Sendable {
         throw FilaFailure(errno: ESTALE, path: exchanged ? source : target)
     }
 
+    /// 收件箱跨卷或跨容器转存，完整发布后才复核并移除源。
+    static func copyInboxItem(_ source: String, version: FileVersion, to target: String, moving: Bool) throws {
+        let directory = FilaPath.directory(of: target)
+        let request = JobRequest(kind: moving ? .move : .copy, sources: [source], destination: directory)
+        let operations = FileOperations(bootstrapRoot: "")
+        let job = FileJob(request: request, operations: operations)
+        try job.checkContainer(directory, outside: source)
+        guard try operations.resolveForWrite(target) == target,
+              try !moving || operations.resolveForDestruction(source) == source
+        else { throw FilaFailure(errno: ESTALE, path: source) }
+        let tally = JobTally(job: job, report: { _ in })
+        tally.beginItem(source)
+        let copied = try job.copy(source, to: target, overwrite: false, tally: tally) { _ in
+            try job.requireSource(source, version: version)
+        }
+        if moving { try job.removeCopiedSource(source, version: copied.source, tally: tally) }
+    }
+
     private func move(_ source: String, to target: String, overwrite: Bool, tally: JobTally) throws {
         // Both ends relative to their parents, opened again now: an ancestor
         // swapped for a link since the guard decided cannot redirect it.
@@ -861,6 +899,18 @@ public final class FileJob: @unchecked Sendable {
             throw failure
         }
         try removeTree(source, tally: tally)
+    }
+
+    private func requireRemovalIdentity(_ item: RemovalIdentity, at source: String) throws {
+        try filaWithDirectory(FilaPath.directory(of: source)) { parent in
+            var status = stat()
+            try filaCheck(source) { fstatat(parent, FilaPath.name(of: source), &status, AT_SYMLINK_NOFOLLOW) }
+            guard status.st_ino == item.inode, FileKind(modeBits: status.st_mode).rawValue == item.kind,
+                  status.st_size == item.size, filaSeconds(status.st_birthtimespec) == item.created,
+                  filaSeconds(status.st_mtimespec) == item.modified else {
+                throw FilaFailure(errno: ESTALE, path: source)
+            }
+        }
     }
 
     private func delete(_ source: String, tally: JobTally) throws {
@@ -912,7 +962,7 @@ public final class FileJob: @unchecked Sendable {
                 throw FilaFailure(code: .cancelled, path: source)
             }
             let code = Darwin.errno
-            throw FilaFailure(errno: code, path: filaFailsWriting(code) ? target : source)
+            throw FilaFailure(errno: code, path: filaCopyFailurePath(code, source: source, destination: target))
         }
     }
 
@@ -1051,15 +1101,21 @@ public final class FileJob: @unchecked Sendable {
         }
     }
 
-    /// Origins are untrusted path metadata. Resolve them and apply the same
-    /// write boundary as a move; never overwrite a newly occupied original name.
-    private func restoreTarget(for source: String) throws -> String {
+    @discardableResult
+    private func requireTrashParent(of source: String) throws -> String {
         var volume = statfs()
         let parent = FilaPath.directory(of: source)
         try filaCheck(parent) { statfs(parent, &volume) }
         let base = try operations.trashBase(volumeMountPoint: filaText(volume.f_mntonname))
         let directory = try operations.resolveForWrite(FilaTrash.directory(under: base))
-        guard parent == directory else { throw FilaFailure(code: .invalidRequest, systemError: EINVAL, path: source) }
+        guard parent.utf8.elementsEqual(directory.utf8) else {
+            throw FilaFailure(code: .invalidRequest, systemError: EINVAL, path: source)
+        }
+        return directory
+    }
+
+    private func restoreTarget(for source: String) throws -> String {
+        let directory = try requireTrashParent(of: source)
         if let identity = request.trashID {
             let recorded = try operations.extendedAttribute(FilaTrash.jobAttribute, at: source)
             guard recorded == Data(identity.uuidString.utf8) else { throw FilaFailure(code: .notFound, path: source) }
@@ -1067,6 +1123,9 @@ public final class FileJob: @unchecked Sendable {
         let data = try operations.extendedAttribute(FilaTrash.originAttribute, at: source)
         guard let origin = String(data: data, encoding: .utf8), origin.utf8.first == UInt8(ascii: "/") else {
             throw FilaFailure(errno: ENOATTR, path: source)
+        }
+        if let expected = request.removal?.origin, !origin.utf8.elementsEqual(expected.utf8) {
+            throw FilaFailure(errno: ESTALE, path: source)
         }
         let target = try operations.resolveForWrite(origin)
         guard target != directory, !FilaGuard.isAncestor(directory, of: target),

@@ -167,7 +167,7 @@ final class TextViewerViewController: TabContentViewController {
         // in a white band.
         stack.snp.makeConstraints { make in
             make.top.equalToSuperview()
-            make.leading.trailing.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
             make.bottom.equalTo(view.keyboardLayoutGuide.snp.top)
         }
 

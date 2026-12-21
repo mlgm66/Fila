@@ -10,7 +10,7 @@ extension OperationCenter {
     /// need — it carries the verb, the icon, and whether the work is over too
     /// fast for a progress row to mean anything.
     enum Kind: String {
-        case copy, move, trash, delete, compress, extract, rename, create, attributes, tags, download
+        case copy, move, trash, delete, restore, compress, extract, rename, create, attributes, tags, download
 
         /// Over before a progress row could be read, so its success is invisible
         /// unless something says so. This is the whole difference between a
@@ -23,6 +23,10 @@ extension OperationCenter {
         }
 
         var canReopen: Bool {
+            self == .trash || self == .delete || self == .restore || canNotify
+        }
+
+        var canNotify: Bool {
             switch self {
             case .copy, .move, .compress, .extract, .download, .tags: true
             default: false
@@ -65,7 +69,7 @@ extension OperationCenter {
     /// and destroying the user's files to undo is worse than not undoing.
     struct Undo {
         let title: String
-        let perform: () async throws -> Void
+        let perform: (UUID) async throws -> Void
     }
 
     struct Operation: Identifiable {
@@ -142,6 +146,10 @@ extension OperationCenter {
             let path = String(subtitle[arrow.upperBound...])
             guard path.hasPrefix("/"), path != "/" else { return subtitle }
             return String(subtitle[..<arrow.upperBound]) + (path as NSString).lastPathComponent
+        }
+
+        var showsInPanel: Bool {
+            isRunning && kind.canReopen && (feedback != .silent || kind.canNotify)
         }
 
         var isCancellable: Bool {

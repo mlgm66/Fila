@@ -71,24 +71,16 @@ extension FileBrowserViewController {
         )
     }
 
-    /// Takes the trash's place in the folder menu, where New would be. Not
-    /// while the listing still streams: emptying what has arrived so far
-    /// would leave the rest with a confirmation that named the wrong count.
     private func emptyTrashAction() -> UIAction {
         UIAction(
             title: String(localized: "Empty Trash"),
             image: UIImage(systemName: "trash"),
             attributes: items.isEmpty || isLoading ? [.destructive, .disabled] : .destructive,
         ) { [weak self] _ in
-            guard let self else { return }
-            // Every entry, hidden ones included: the trash is emptied, not the
-            // view of it. The permanent-delete confirmation names the count.
-            delete(items.map(path(of:)), permanently: true)
+            self?.fileActions.emptyTrash()
         }
     }
 
-    /// Put Back is not a job, so nothing tells this list to reload but the
-    /// action itself — which `removalDidEnd` does.
     func putBack(_ paths: [String]) {
         fileActions.putBack(paths)
     }
@@ -124,8 +116,7 @@ extension FileBrowserViewController {
         if isTrash {
             return FilaMenu.groups([selectAction] + navigation, display + [sort], [emptyTrashAction()])
         }
-        let create = UIMenu(title: String(localized: "New"), image: UIImage(systemName: "plus"), children: creationActions())
-        return FilaMenu.groups([create], [selectAction] + navigation, display + [sort], [importMenu()])
+        return FilaMenu.groups([selectAction] + creationActions(), navigation, display, [importMenu()], [sort])
     }
 
     /// The layout the list is in now, named and pictured: "Show as List" while

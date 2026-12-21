@@ -20,6 +20,7 @@ final class SearchViewController: TabContentViewController {
     private var searchID = UUID()
     private var renderedQuery: String?
     private var renderedScope: Scope?
+    private var renderedCompactLayout = AppPreferences.shared.usesCompactLayout
     private var hits: [FileSearchResult] = []
     private var walk: Task<Void, Never>?
     /// A subtree walk a newer search in this tab stopped; run again when this
@@ -101,6 +102,9 @@ final class SearchViewController: TabContentViewController {
             make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
         }
         installFilterBar()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(preferencesChanged), name: .filaPreferencesChanged, object: nil,
+        )
         if #available(iOS 26.0, *) {
             collectionView.topEdgeEffect.style = .soft
             collectionView.bottomEdgeEffect.style = .soft
@@ -114,6 +118,7 @@ final class SearchViewController: TabContentViewController {
                 detail: self?.scope == .folder ? nil : FilePresentation.visibleName(hit.directory),
                 image: FilePresentation.image(for: hit.node),
                 highlight: self?.query,
+                compact: AppPreferences.shared.usesCompactLayout,
             )
             cell.showThumbnail(for: hit.path, node: hit.node, session: .shared)
             cell.accessories = hit.node.isNavigable ? [.disclosureIndicator()] : []
@@ -368,18 +373,26 @@ final class SearchViewController: TabContentViewController {
         apply()
     }
 
+    @objc private func preferencesChanged() {
+        guard renderedCompactLayout != AppPreferences.shared.usesCompactLayout else { return }
+        apply()
+        collectionView.collectionViewLayout.invalidateLayout()
+    }
+
     private func apply() {
         var snapshot = NSDiffableDataSourceSnapshot<Int, FileSearchResult>()
         snapshot.appendSections([0])
         snapshot.appendItems(hits)
         // Identity describes the file, not the highlighted query. Retained
         // rows must be configured again even when the result set is unchanged.
-        if renderedQuery != query || renderedScope != scope {
+        let compact = AppPreferences.shared.usesCompactLayout
+        if renderedQuery != query || renderedScope != scope || renderedCompactLayout != compact {
             let existing = Set(dataSource.snapshot().itemIdentifiers)
             snapshot.reconfigureItems(hits.filter { existing.contains($0) })
         }
         renderedQuery = query
         renderedScope = scope
+        renderedCompactLayout = compact
         dataSource.apply(snapshot, animatingDifferences: false)
         let showsFooter = footerText != nil
         if showsFooter != hasFooterLayout {

@@ -116,6 +116,7 @@ enum FailureMessage {
             }
         }
         switch failure.systemError {
+        case ESTALE: return String(localized: "File Changed on Disk")
         case ENOSPC: return String(localized: "There is not enough free space to finish this operation safely. Free up space or choose another destination.")
         case EROFS: return String(localized: "The destination is read-only. Choose a writable folder.")
         case ENOTEMPTY: return String(localized: "The destination folder is not empty and cannot be replaced. Rename the item or choose another folder.")

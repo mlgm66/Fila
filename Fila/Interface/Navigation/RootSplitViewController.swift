@@ -1,6 +1,7 @@
 import AVKit
 import FilaBackendKit
 import FilaBackendUI
+import FilaClient
 import Then
 import UIKit
 
@@ -33,6 +34,7 @@ final class RootSplitViewController: UISplitViewController {
     /// One runtime owner moves intact between the split view's column hosts.
     /// A size-class change never dismantles a tab's navigation subtree.
     let content: TabContainerViewController
+    let fileImports = FileImportQueue()
     private let wideContent = UIViewController()
     private let compactContent = UIViewController()
     private var sidebarDismissal: CADisplayLink?
@@ -107,7 +109,7 @@ final class RootSplitViewController: UISplitViewController {
     /// tab, into the visible column. The navigation controllers stay parented.
     private func syncContentColumn() {
         content.move(to: isCollapsed ? compactContent : wideContent)
-        if content.navigation == nil {
+        if content.navigation == nil, !content.isShowingOverview {
             content.showCurrentTab()
         }
         content.refreshSidebarButton()

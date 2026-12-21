@@ -114,8 +114,7 @@ final class ImageViewerViewController: TabContentViewController {
         addChild(host)
         view.addSubview(host.view)
         host.view.snp.makeConstraints { make in
-            make.leading.trailing.equalToSuperview()
-            make.top.bottom.equalTo(view.safeAreaLayoutGuide)
+            make.edges.equalTo(view.safeAreaLayoutGuide)
         }
         host.didMove(toParent: self)
         current.loadViewIfNeeded()

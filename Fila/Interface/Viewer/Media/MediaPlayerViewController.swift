@@ -149,6 +149,7 @@ final class MediaPlayerViewController: TabContentViewController {
         controller.updatesNowPlayingInfoCenter = false
         addChild(controller)
         controller.view.backgroundColor = .clear
+        controller.view.clipsToBounds = true
         video.surface.addSubview(controller.view)
         controller.view.snp.makeConstraints { make in make.edges.equalToSuperview() }
         controller.didMove(toParent: self)

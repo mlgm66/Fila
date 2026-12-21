@@ -151,7 +151,8 @@ final class ArchiveBrowserViewController: TabContentViewController, PreviewPrepa
         }
         view.addSubview(collectionView)
         collectionView.snp.makeConstraints { make in
-            make.edges.equalToSuperview()
+            make.top.bottom.equalToSuperview()
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide)
         }
 
         let cell = UICollectionView.CellRegistration<UICollectionViewListCell, Item> { cell, _, item in

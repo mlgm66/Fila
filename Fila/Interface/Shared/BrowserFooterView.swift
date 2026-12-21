@@ -30,6 +30,9 @@ final class BrowserFooterView: UICollectionReusableView {
     /// ends up against the margin.
     private let slack = UIView()
     private var buttons: [UIButton] = []
+    var usesSectionInsets = false {
+        didSet { if oldValue != usesSectionInsets { setNeedsLayout() } }
+    }
 
     /// The facts, in the order they are read. Nothing is shown until there is
     /// something to say.
@@ -61,6 +64,17 @@ final class BrowserFooterView: UICollectionReusableView {
     @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("not supported")
+    }
+
+    override func layoutSubviews() {
+        let margin = usesSectionInsets ? 0 : FileListLayout.margin(
+            width: bounds.width, regularWidth: traitCollection.horizontalSizeClass == .regular,
+        )
+        if directionalLayoutMargins.leading != margin || directionalLayoutMargins.trailing != margin {
+            directionalLayoutMargins.leading = margin
+            directionalLayoutMargins.trailing = margin
+        }
+        super.layoutSubviews()
     }
 
     private func render() {

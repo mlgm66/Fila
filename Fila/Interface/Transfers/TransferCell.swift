@@ -29,6 +29,11 @@ final class TransferCell: UICollectionViewListCell {
         fatalError("not supported")
     }
 
+    override func layoutSubviews() {
+        updateListMargins()
+        super.layoutSubviews()
+    }
+
     private func build() {
         symbolView.do {
             $0.contentMode = .center

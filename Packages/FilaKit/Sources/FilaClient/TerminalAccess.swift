@@ -105,4 +105,6 @@ public extension TerminalAccess {
 /// only way to open a terminal. Resolved by the local module to build the
 /// full-filesystem backend, and by the app for the terminal; a build that
 /// bundles no privileged module resolves nothing here.
-public protocol PrivilegedFileAccess: LocalFileAccess, TerminalAccess {}
+public protocol PrivilegedFileAccess: LocalFileAccess, TerminalAccess {
+    func setAppForeground(_ foreground: Bool, completion: @escaping @Sendable () -> Void)
+}

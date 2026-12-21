@@ -1,4 +1,5 @@
 import FilaBackendKit
+import FilaClient
 import FilaFileOps
 import FilaLog
 import Foundation
@@ -77,18 +78,62 @@ final class AppBackendHost: BackendHost {
         FilaLog.info("backend removed: \(id)")
     }
 
-    /// Save to Fila's shared Inbox. Open In imports retain the system's
-    /// Documents/Inbox until the user chooses a destination. Without a
-    /// provisioned App Group, the app still exposes that local Inbox.
+    private var draining = false
+    private var refreshRequested = false
+
     var inboxDirectory: String? {
-        if let identifier = Bundle.main.object(forInfoDictionaryKey: "FilaAppGroupIdentifier") as? String,
-           let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier),
-           let inbox = try? SharedInbox.directory(in: group)
-        {
-            return inbox.path
+        if LocalFileService.processReach != .container, let group = SharedInbox.containerURL(),
+           let shared = try? SharedInbox.directory(in: group) {
+            return shared.path
         }
-        let inbox = NSHomeDirectory() + "/Documents/Inbox"
-        try? FileManager.default.createDirectory(atPath: inbox, withIntermediateDirectories: true)
-        return inbox
+        do { return try SharedInbox.localDirectory(in: Self.documents).path }
+        catch {
+            FilaLog.warning("local Inbox unavailable: \(error)")
+            return nil
+        }
+    }
+
+    private nonisolated static var documents: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Documents", isDirectory: true)
+    }
+
+    func refreshInbox() {
+        guard !draining else {
+            refreshRequested = true
+            return
+        }
+        draining = true
+        Task {
+            defer { draining = false }
+            repeat {
+                refreshRequested = false
+                let sandboxed = LocalFileService.processReach == .container
+                let directory = await Task.detached(priority: .utility) { () -> URL? in
+                    do {
+                        let group = SharedInbox.containerURL()
+                        if !sandboxed, let group { return try SharedInbox.directory(in: group) }
+                        let local = try SharedInbox.localDirectory(in: Self.documents)
+                        if let group {
+                            let shared = try SharedInbox.directory(in: group)
+                            try SharedInbox.drain(from: shared, into: local) { error in
+                                FilaLog.warning("Inbox item retained: \(error)")
+                            }
+                        }
+                        return local
+                    } catch {
+                        FilaLog.warning("Inbox refresh failed: \(error)")
+                        return nil
+                    }
+                }.value
+                if let directory {
+                    let backend = FileSession.shared.local
+                    if let path = backend.servicePath(forAbsolute: directory.path) {
+                        let location = backend.absolutePath(path)
+                        backend.invalidate([location, (location as NSString).deletingLastPathComponent])
+                    }
+                }
+            } while refreshRequested
+        }
     }
 }

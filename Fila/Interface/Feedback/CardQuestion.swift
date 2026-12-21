@@ -31,7 +31,7 @@ enum CardQuestion {
         }
     }
 
-    private final class Answer<Value: Sendable> {
+    final class Answer<Value: Sendable> {
         private var continuation: CheckedContinuation<Value, Never>?
         private let whenGone: Value
 

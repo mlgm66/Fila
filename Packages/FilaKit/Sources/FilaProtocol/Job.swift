@@ -59,6 +59,8 @@ public struct JobRequest: Sendable, Hashable, Codable {
     /// The daemon owns where the trash is; the client only says whether it
     /// wants one.
     public var taskID: UUID?
+    public var notification: JobNotification?
+    public var removal: RemovalSnapshot?
     public var useTrash: Bool
     /// Identifies a trash batch across copies. Restore may require this identity.
     public var trashID: UUID?

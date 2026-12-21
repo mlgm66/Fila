@@ -41,6 +41,29 @@ struct ArchiveJobTests {
         }
     }
 
+    @Test
+    func sandboxArchiveRoundTripAndOverwrite() throws {
+        try withScratch { scratch in
+            let tree = try makeTree(in: scratch)
+            let archive = scratch.appendingPathComponent("items.zip")
+            let output = scratch.appendingPathComponent("out")
+            let compressed = run(JobRequest(kind: .compress, sources: [tree.path], destination: archive.path, archive: ArchiveOptions()))
+            try #require(compressed.outcome.code == .success)
+            let request = JobRequest(kind: .extract, sources: [archive.path], destination: output.path, overwrite: true, archive: ArchiveOptions())
+            try #require(run(request).outcome.code == .success)
+            let file = output.appendingPathComponent("tree/top.txt")
+            try Data("changed".utf8).write(to: file)
+            let before = try FileManager.default.attributesOfItem(atPath: file.path)
+            try #require(run(request).outcome.code == .success)
+            let after = try FileManager.default.attributesOfItem(atPath: file.path)
+            #expect(after[.ownerAccountID] as? Int == before[.ownerAccountID] as? Int)
+            #expect(after[.groupOwnerAccountID] as? Int == before[.groupOwnerAccountID] as? Int)
+            #expect(try Data(contentsOf: file) == Data("hello".utf8))
+            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: output.appendingPathComponent("tree/link").path) == "top.txt")
+            #expect(try Data(contentsOf: output.appendingPathComponent("tree/nested/payload.bin")) == samplePayload(byteCount: 200_000))
+        }
+    }
+
     private func makeTree(in scratch: URL) throws -> URL {
         let tree = scratch.appendingPathComponent("tree")
         try FileManager.default.createDirectory(at: tree.appendingPathComponent("nested"), withIntermediateDirectories: true)

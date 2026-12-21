@@ -35,6 +35,7 @@ final class DaemonServer: @unchecked Sendable {
 
         let listings = ListingRegistry()
         var jobs: [UInt64: FileJob] = [:]
+        var isForeground = false
         /// The terminals this peer opened. A pid and a dispatch source each —
         /// the master descriptor and every byte of the stream belong to the
         /// app. Departure hangs up their original process groups and waits for
@@ -93,6 +94,7 @@ final class DaemonServer: @unchecked Sendable {
     private var nextJobIdentifier: UInt64 = 1
     private var nextTerminalIdentifier: UInt64 = 1
     private var runningJobCount = 0
+    private var pendingNotifications = 0
     /// Spawned processes that have not been reaped, across every peer. Counted
     /// for the same reason `runningJobCount` is: exiting underneath one leaves
     /// something running as root that nothing is watching any more.
@@ -225,6 +227,11 @@ final class DaemonServer: @unchecked Sendable {
             xpc_dictionary_set_uint64(reply, FilaWireKey.version, FilaProtocol.version)
             xpc_dictionary_set_string(reply, FilaWireKey.installRoot, InstallRoot.current)
 
+        case .setAppForeground:
+            guard let value = xpc_dictionary_get_value(message, FilaWireKey.appForeground),
+                  xpc_get_type(value) == FilaXPC.typeBool else { throw FilaFailure(code: .invalidRequest) }
+            peer.isForeground = xpc_bool_get_value(value)
+
         case .listDirectory:
             let page = try peer.listings.page(
                 directory: string(FilaWireKey.path, in: message),
@@ -336,8 +343,9 @@ final class DaemonServer: @unchecked Sendable {
                 xpc_dictionary_set_data(reply, FilaWireKey.attributeValue, $0.baseAddress, $0.count)
             }
 
-        case .startJob:
-            guard let request = JobRequest(decoding: message) else {
+        case .startJob, .startRemoval:
+            guard let request = JobRequest(decoding: message),
+                  (request.removal != nil) == (operation == .startRemoval) else {
                 throw FilaFailure(code: .invalidRequest)
             }
             if let taskID = request.taskID {
@@ -568,6 +576,16 @@ final class DaemonServer: @unchecked Sendable {
                     self.jobStore.record(receipt)
                     self.persistentJobs[persistent.taskID] = nil
                     persistent.complete(outcome, skipped: skipped)
+                    if let notice = request.completionNotice(outcome, skipped: skipped, foreground: self.peers.values.contains(where: \.isForeground)) {
+                        self.pendingNotifications += 1
+                        DaemonNotificationPoster.post(notice) { [weak self] in
+                            guard let self else { return }
+                            self.controlQueue.async {
+                                self.pendingNotifications -= 1
+                                self.scheduleIdleExit()
+                            }
+                        }
+                    }
                 }
                 self.jobFinished(identifier, key: key)
             }
@@ -631,7 +649,7 @@ final class DaemonServer: @unchecked Sendable {
             // A job survives the peer that started it long enough to finish or
             // to notice it was cancelled. Exiting underneath one would leave a
             // half-copied tree with nobody to report it.
-            guard runningJobCount == 0 else { return }
+            guard runningJobCount == 0, pendingNotifications == 0 else { return }
             // Group signalling must finish and each direct child must be
             // reaped before this owner exits. This is not a descendant count.
             guard liveTerminalCount == 0 else { return }

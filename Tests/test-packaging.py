@@ -120,6 +120,20 @@ with tempfile.TemporaryDirectory(prefix="fila-package-test-") as workspace:
     (app / ".jbroot").unlink()
     print("PASS installed-device symlink rejected")
 
+    bundle_id = plistlib.loads((products / "Fila.app/Info.plist").read_bytes())["CFBundleIdentifier"]
+    deb = work / "tasks.deb"
+    run(["bash", SCRIPTS / "package-deb.sh", products / "Fila.app", products / "filad", products / "fila-archive",
+         ROOT / "Packaging/DEBIAN/control", ROOT / "Packaging/Fila.entitlements", ROOT / "Packaging/Filad.entitlements",
+         ROOT / "Packaging/wiki.qaq.filad.plist", deb, bundle_id, version, "iphoneos-arm64e", "roothide", ""])
+    run(["dpkg-deb", "-x", deb, work / "tasks"])
+    tools = work / "tasks/usr/libexec"
+    key = "com.apple.private.usernotifications.bundle-identifiers"
+    daemon = plistlib.loads(run(["ldid", "-e", tools / "filad"]).encode())
+    helper = plistlib.loads(run(["ldid", "-e", tools / "fila-archive"]).encode())
+    assert daemon.get(key) == [bundle_id]
+    assert key not in helper
+    print("PASS task notifications limited to the app's own daemon")
+
     # Corrupt the packager's output after compression. Both packagers must
     # reject it before replacing an already published artifact.
     wrappers = work / "bin"

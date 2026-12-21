@@ -91,21 +91,20 @@ enum FileDelivery {
         }
     }
 
-    /// Files another app hands over — a picker's selection, a drop — taken
-    /// into a workspace behind the progress card, then delivered like any
-    /// copy. One at a time, so identical names in the selection get the same
-    /// replacement question as a collision on disk. Each workspace is removed
-    /// whatever happened; the first failure stops the rest.
+    /// 每项独立暂存，读取失败继续下一项，取消或拒绝冲突处理时停止。
     static func importFiles(
         count: Int,
         into target: FileReference,
         from presenter: UIViewController,
-        prepare: @escaping @MainActor (_ index: Int, _ workspace: URL) async throws -> URL,
+        prepare: @escaping @MainActor (_ index: Int, _ workspace: DropWorkspace) async throws -> URL,
     ) async {
-        do {
-            for index in 0 ..< count {
-                let workspace = try await FileSession.shared.makeTemporaryDirectory()
-                defer { try? FileManager.default.removeItem(at: workspace) }
+        var firstFailure: Error?
+        defer { if let firstFailure { reportImport(firstFailure) } }
+        for index in 0 ..< count {
+            do {
+                let folder = try await FileSession.shared.makeTemporaryDirectory()
+                let workspace = try DropWorkspace { folder }
+                defer { workspace.discard() }
                 let file = try await ProgressCard.run(
                     title: String(localized: "Preparing…"),
                     message: String(localized: "Loading the selected file for import."),
@@ -113,9 +112,10 @@ enum FileDelivery {
                     from: presenter,
                 ) { _ in try await prepare(index, workspace) }
                 guard await deliver([.local(file.path)], into: target, mode: .copy, from: presenter) else { return }
+            } catch {
+                if error is CancellationError || (error as? FilaFailure)?.code == .cancelled { return }
+                if firstFailure == nil { firstFailure = error }
             }
-        } catch {
-            reportImport(error)
         }
     }
 
@@ -142,7 +142,7 @@ enum FileDelivery {
                 }
                 let outcome = try await center.awaitDeliveryJob(request, operation: identity)
                 guard outcome.code != .success else { return outcome }
-                guard isNativeConflict(outcome, kind: request.kind, singleItem: false) else { throw outcome }
+                guard request.needsConflictChoice(outcome) else { throw outcome }
                 var backups: [String] = []
                 for (index, source) in request.sources.enumerated() {
                     var item = request
@@ -173,14 +173,6 @@ enum FileDelivery {
         }
     }
 
-    private static func isNativeConflict(_ failure: FilaFailure, kind: FilaJobKind, singleItem: Bool) -> Bool {
-        switch failure.reason {
-        case .destinationExists, .differentItemKinds: true
-        case .sameLocation, .sameItem: kind == .copy
-        default: singleItem && failure.systemError == EEXIST
-        }
-    }
-
     private static func nativeItem(
         _ request: JobRequest, center: OperationCenter, identity: UUID, partOfBatch: Bool = false, choose: (Conflict) async -> ConflictChoice?,
     ) async throws -> FilaFailure {
@@ -189,7 +181,7 @@ enum FileDelivery {
         guard hello.protocolVersion >= FilaProtocol.version else { throw FilaFailure(errno: ENOTSUP) }
         let outcome = try await center.awaitDeliveryJob(request, operation: identity, partOfBatch: partOfBatch)
         guard outcome.code != .success else { return outcome }
-        guard isNativeConflict(outcome, kind: request.kind, singleItem: true),
+        guard request.needsConflictChoice(outcome),
               let target = outcome.path, let source = request.sources.first else { throw outcome }
 
         let incoming = try await session.perform(retryOnDisconnect: true) { try await $0.details(of: source) }
@@ -212,7 +204,7 @@ enum FileDelivery {
         }
         let result = try await center.awaitDeliveryJob(resolved, operation: identity, partOfBatch: partOfBatch)
         guard result.code != .success else { return result }
-        if choice == .merge, result.reason == .differentItemKinds, let path = result.path {
+        if resolved.needsConflictChoice(result), let path = result.path {
             let nested = Conflict(name: conflict.name, directory: conflict.directory, nestedMismatch: FilaPath.name(of: path))
             guard await choose(nested) == .rename else { throw FilaFailure(code: .cancelled) }
             resolved.folderConflict = nil

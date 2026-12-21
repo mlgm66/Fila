@@ -1,4 +1,5 @@
-import AlertController
+import FilaClient
+import FilaFileOps
 import FilaLog
 import FilaProtocol
 import UIKit
@@ -6,127 +7,125 @@ import UIKit
 extension FileActions {
     func delete(_ paths: [String], permanently: Bool = false) {
         guard !paths.isEmpty else { return }
-        // Inside the trash every delete is final, whichever control asked:
-        // trashing a trashed item would only move it within the trash.
-        if Self.movesToTrash, !permanently, !paths.allSatisfy(Self.isInTrash) {
-            startDelete(paths, useTrash: true)
-        } else {
-            guard let presenter = activePresenter else { return }
-            PermanentDeleteConfirmation.present(
-                from: presenter,
-                title: String(localized: "Delete Permanently?"),
-                message: String(localized: "\(paths.count) items will be deleted and cannot be recovered."),
-            ) { self.startDelete(paths) }
+        let parents = Set(paths.map { ($0 as NSString).deletingLastPathComponent })
+        let inTrash = parents.allSatisfy(Self.isTrash)
+        let selection = removals?.removalSelection(paths)
+        if Self.movesToTrash, !permanently, !inTrash {
+            startRemoval(JobRequest(kind: .delete, sources: paths, useTrash: true), selection: selection)
+            return
         }
-    }
-
-    /// Never with `overrideGuard`: the app offers no way past the guard.
-    /// The wire field stays for the daemon's contract, and nothing here
-    /// sets it.
-    private func startDelete(_ paths: [String], useTrash: Bool = false) {
-        if !useTrash {
-            FilaLog.info("permanent delete of \(paths.count) item(s)")
-            // The names at verbose and not at info, because Empty Trash comes
-            // through here with everything in it — thousands of lines would
-            // evict the history that explains why they were deleted. Turn the
-            // log up first and the record is complete.
-            for path in paths {
-                FilaLog.verbose("permanent delete: \(path)")
-            }
-        }
-        presenter?.setEditing(false, animated: true)
-        removals?.removalWillStart(paths)
         Task {
-            let kind: OperationCenter.Kind = useTrash ? .trash : .delete
-            let description = OperationCenter.describe(paths, destination: nil)
-            // A folder of ten thousand files and a cross-volume trash both take
-            // minutes, and this is the card that says so.
-            let cover = jobCover()
-            let result: Result<FilaFailure, Error>
             do {
-                let outcome = try await withSourceLocked {
-                    if useTrash {
-                        return try await session.operations.trash(
-                            paths,
-                            feedback: .successOnly,
-                            started: { cover.show(job: $0, in: self.session.operations) },
-                        )
-                    }
-                    return try await session.operations.awaitJob(
-                        JobRequest(kind: .delete, sources: paths, useTrash: useTrash),
-                        kind: kind,
-                        subtitle: description,
-                        feedback: .successOnly,
-                        started: { cover.show(job: $0, in: self.session.operations) },
-                    )
-                }
-                result = .success(outcome)
-            } catch { result = .failure(error) }
-            // Now, not once the card is gone: the list re-reads the folder
-            // while the card closes, and a failed item is back by the time
-            // its failure is reported.
-            removals?.removalDidEnd(paths)
-
-            let complete = {
-                switch result {
-                case let .success(outcome):
-                    if outcome.code == .success {
-                        self.didRemove()
-                    } else if outcome.code != .cancelled {
-                        self.reportDeleteFailure(outcome, paths: paths, useTrash: useTrash)
-                    }
-                case let .failure(failure as FilaFailure):
-                    self.reportDeleteFailure(failure, paths: paths, useTrash: useTrash)
-                case let .failure(error): self.report(error)
-                }
-            }
-            cover.settle(complete)
+                let (request, _) = try await session.operations.prepareDelete(
+                    paths, useTrash: false, inTrash: inTrash, selection: selection,
+                )
+                confirmDelete(request)
+            } catch { report(error) }
         }
     }
 
-    private func reportDeleteFailure(_ failure: FilaFailure, paths: [String], useTrash: Bool) {
-        guard failure.code != .success, failure.code != .cancelled else { return }
-        guard useTrash, Self.trashIsUnwritable(failure),
-              let presenter = activePresenter else { return report(failure) }
+    func putBack(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        startRemoval(JobRequest(kind: .restore, sources: paths), selection: removals?.removalSelection(paths))
+    }
+
+    func emptyTrash() {
+        guard Self.backendHasTrash, let path = session.trashDirectory else { return }
+        Task {
+            do {
+                let pages = DirectoryReader.pages(in: path, session: session).makeAsyncIterator()
+                let request = try await RemovalBatch.emptyTrash(in: path) { try await pages.next() }
+                guard session.trashDirectory == path, Self.backendHasTrash, activePresenter != nil else { return }
+                guard let request else {
+                    session.refreshTrashState()
+                    Toast.show(String(localized: "Trash Is Empty"))
+                    return
+                }
+                confirmDelete(request)
+            } catch { report(error) }
+        }
+    }
+
+    private func confirmDelete(_ request: JobRequest) {
+        guard let presenter = activePresenter else { return }
         PermanentDeleteConfirmation.present(
             from: presenter,
-            title: String(localized: "Cannot Move to Trash"),
-            message: String(localized: "The trash cannot be written to. Permanently delete the selected items still at their original paths? Items already in the trash will stay there. This cannot be undone."),
-        ) { self.deleteRemainingItems(at: paths) }
+            title: String(localized: "Delete Permanently?"),
+            message: String(localized: "\(request.sources.count) items will be deleted and cannot be recovered."),
+        ) { self.startRemoval(request) }
     }
 
-    /// A read-only volume, or a trash folder this process may not create —
-    /// `mobile` cannot make one at a volume root. A refusal anywhere else is
-    /// not the trash's: the same item would refuse a permanent delete too.
-    private static func trashIsUnwritable(_ failure: FilaFailure) -> Bool {
-        switch failure.systemError {
-        case EROFS:
-            true
-        case EACCES, EPERM:
-            failure.path.map { ($0 as NSString).lastPathComponent } == FilaTrash.directoryName
-        default:
-            false
+    private func startRemoval(_ request: JobRequest, selection: [String: RemovalIdentity]? = nil) {
+        let paths = request.sources
+        presenter?.setEditing(false, animated: true)
+        Task {
+            let center = session.operations
+            var prepared: JobRequest?
+            do {
+                try await center.removals.perform(paths) {
+                    if request.kind == .delete, !request.useTrash {
+                        FilaLog.info("permanent delete of \(paths.count) item(s)")
+                    }
+                    removals?.removalWillStart(paths)
+                    defer { removals?.removalDidEnd(paths) }
+                    let work = {
+                        try await center.awaitRemoval(request, selection: selection) { prepared = $0 }
+                    }
+                    if presenter is ViewerContainerViewController {
+                        try await withSourceLocked { try await work() }
+                    } else {
+                        try await work()
+                    }
+                }
+                didRemove()
+            } catch let failure as FilaFailure {
+                if request.kind == .restore, failure.systemError == ENOATTR {
+                    let name = failure.path.map { ($0 as NSString).lastPathComponent } ?? ""
+                    let title = String(localized: "Cannot Put Back")
+                    let message = String(localized: "The original location of “\(name)” is unknown. It can only be deleted permanently.")
+                    if let activePresenter { activePresenter.presentMessage(title, message: message) }
+                    else { FeedbackAlert.show(title, message: message) }
+                } else if let prepared, failure.code != .cancelled, Self.trashIsUnwritable(failure), let presenter = activePresenter {
+                    PermanentDeleteConfirmation.present(
+                        from: presenter,
+                        title: String(localized: "Cannot Move to Trash"),
+                        message: String(localized: "The trash cannot be written to. Permanently delete the selected items still at their original paths? Items already in the trash will stay there. This cannot be undone."),
+                    ) { self.deleteRemainingItems(prepared) }
+                } else {
+                    report(failure)
+                }
+            } catch { report(error) }
         }
     }
 
-    /// A new, explicitly confirmed deletion of the items currently at these
-    /// paths. Missing names are skipped, never treated as proof of a trash move.
-    private func deleteRemainingItems(at paths: [String]) {
+    private static func trashIsUnwritable(_ failure: FilaFailure) -> Bool {
+        switch failure.systemError {
+        case EROFS: true
+        case EACCES, EPERM: failure.path.map { ($0 as NSString).lastPathComponent } == FilaTrash.directoryName
+        default: false
+        }
+    }
+
+    private func deleteRemainingItems(_ request: JobRequest) {
+        guard let snapshot = request.removal else { return }
         Task {
             do {
                 var remaining: [String] = []
-                for path in paths {
+                var items: [RemovalIdentity] = []
+                for (path, item) in zip(request.sources, snapshot.items) {
                     do {
-                        _ = try await session.perform { try await $0.details(of: path) }
+                        let details = try await session.perform { try await $0.details(of: path) }
+                        guard RemovalIdentity(details.node) == item else { throw FilaFailure(errno: ESTALE, path: path) }
                         remaining.append(path)
-                    } catch let failure as FilaFailure
-                        where failure.code == .notFound || failure.systemError == ENOENT
-                    {
+                        items.append(item)
+                    } catch let failure as FilaFailure where failure.code == .notFound || failure.systemError == ENOENT {
                         continue
                     }
                 }
                 guard !remaining.isEmpty else { didRemove(); return }
-                startDelete(remaining)
+                var checked = JobRequest(kind: .delete, sources: remaining)
+                checked.removal = RemovalSnapshot(items: items, inTrash: false)
+                startRemoval(checked)
             } catch { report(error) }
         }
     }

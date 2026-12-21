@@ -22,6 +22,7 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
     /// Counts the links built, so a reply can name the one it was sent on
     /// without holding it. See `invalidate(generation:)`.
     private var connectionGeneration: UInt64 = 0
+    private var appForeground: Bool?
     /// `FilaLog.instance` of the daemon that answered the last log poll. The
     /// log screen holds one cursor, so this is the daemon that cursor belongs to.
     private var logInstance: String?
@@ -40,6 +41,25 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
 
     init(streams: FileEventStreams) {
         self.streams = streams
+    }
+
+    func setAppForeground(_ foreground: Bool, completion: @escaping @Sendable () -> Void) {
+        stateLock.lock()
+        appForeground = foreground
+        guard let connection else {
+            stateLock.unlock()
+            completion()
+            return
+        }
+        sendVisibility(foreground, on: connection, completion: completion)
+        stateLock.unlock()
+    }
+
+    private func sendVisibility(_ foreground: Bool, on connection: xpc_connection_t, completion: @escaping @Sendable () -> Void) {
+        let request = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_uint64(request, FilaWireKey.operation, FilaOperation.setAppForeground.rawValue)
+        xpc_dictionary_set_bool(request, FilaWireKey.appForeground, foreground)
+        xpc_connection_send_message_with_reply(connection, request, queue) { _ in completion() }
     }
 
     // MARK: - Requests
@@ -207,7 +227,8 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
 
     func startJob(_ job: JobRequest) async throws -> LocalJobID {
         let link = try activeConnection()
-        let reply = try await send(.startJob, on: link) { job.encode(into: $0) }
+        let operation: FilaOperation = job.removal == nil ? .startJob : .startRemoval
+        let reply = try await send(operation, on: link) { job.encode(into: $0) }
         return LocalJobID(xpc_dictionary_get_uint64(reply, FilaWireKey.jobIdentifier), generation: link.generation)
     }
 
@@ -377,6 +398,9 @@ final class DaemonFileService: LocalFileAccess, @unchecked Sendable {
             }
         }
         xpc_connection_activate(created)
+        if let appForeground {
+            sendVisibility(appForeground, on: created) {}
+        }
         connection = created
         connectionGeneration = generation
         return (created, generation)

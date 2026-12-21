@@ -82,12 +82,6 @@ final class SidebarViewController: UIViewController {
     private var tagFeedbackTask: Task<Void, Never>?
     private var store: FileTagStore { .shared }
     private var mountTask: Task<Void, Never>?
-    /// Whether the trash holds anything, so its row can show a full or empty
-    /// bin. Asked of the backend rather than the app's own filesystem: the
-    /// trash is root-owned 0700 on a daemon. A missing or unreadable trash is
-    /// an empty one.
-    private var trashHasItems = false
-    private var trashProbe: Task<Void, Never>?
     private var columnToggle: UIBarButtonItem?
     private lazy var doneItem: UIBarButtonItem = {
         let item = UIBarButtonItem(image: UIImage(systemName: "checkmark"), primaryAction: UIAction { [weak self] _ in
@@ -176,7 +170,6 @@ final class SidebarViewController: UIViewController {
         recentPublication?.cancel()
         openTask?.cancel()
         mountTask?.cancel()
-        trashProbe?.cancel()
         sidebarTask?.cancel()
         tagFeedbackTask?.cancel()
     }
@@ -262,9 +255,9 @@ final class SidebarViewController: UIViewController {
         NotificationCenter.default.addObserver(self, selector: #selector(operationsChanged), name: .filaOperationsChanged, object: nil)
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(probeTrash),
-            name: .filaJobFinished,
-            object: nil,
+            selector: #selector(rebuild),
+            name: FileSession.trashStateChanged,
+            object: session,
         )
         NotificationCenter.default.addObserver(
             self,
@@ -275,7 +268,7 @@ final class SidebarViewController: UIViewController {
         Task { [weak self] in
             await FileSession.shared.ready()
             self?.rebuild()
-            self?.probeTrash()
+            self?.session.refreshTrashState()
         }
     }
 
@@ -288,7 +281,7 @@ final class SidebarViewController: UIViewController {
             return
         }
         loadShortcutItems(refresh: true)
-        probeTrash()
+        session.refreshTrashState()
         loadMounts()
     }
 
@@ -298,7 +291,6 @@ final class SidebarViewController: UIViewController {
         shortcutTask?.cancel()
         recentPublication?.cancel()
         recentPublication = nil
-        trashProbe?.cancel()
         mountTask?.cancel()
         openTask?.cancel()
     }
@@ -331,28 +323,6 @@ final class SidebarViewController: UIViewController {
 
     @objc private func operationsChanged() {
         updateBarButtons()
-    }
-
-    /// One page is enough: the question is whether there is anything at all.
-    @objc private func probeTrash() {
-        guard let path = session.trashDirectory else { return }
-        trashProbe?.cancel()
-        trashProbe = Task { [weak self, session] in
-            let page = try? await session.perform(retryOnDisconnect: true) { link in
-                let page = try await link.list(directory: path, cursor: 0)
-                // A trash longer than a page leaves the listing open in the
-                // daemon, and this probe runs after every job.
-                if page.cursor != 0 {
-                    try? await link.closeDirectory(cursor: page.cursor)
-                }
-                return page
-            }
-            guard let self, !Task.isCancelled else { return }
-            let hasItems = page?.entries.isEmpty == false
-            guard hasItems != trashHasItems else { return }
-            trashHasItems = hasItems
-            rebuild()
-        }
     }
 
     // MARK: - Rows
@@ -409,7 +379,7 @@ final class SidebarViewController: UIViewController {
                 switch presetDestinations[preset] {
                 case let .directory(place):
                     name = place.title
-                    image = FilePresentation.image(for: preset == .trash && !trashHasItems ? .artwork("trash-empty") : place.icon)
+                    image = FilePresentation.image(for: preset == .trash && !session.trashHasItems ? .artwork("trash-empty") : place.icon)
                 case let .catalog(root):
                     name = root.displayName
                     image = SidebarLocation.image(for: root)
@@ -986,10 +956,21 @@ final class SidebarViewController: UIViewController {
         }
     }
 
+    private func emptyTrash() {
+        guard !managing, managementTransition == nil, let trash = session.trashDirectory else { return }
+        FileActions(presenter: self, directory: trash).emptyTrash()
+    }
+
     private func swipeActions(at indexPath: IndexPath, leading: Bool) -> UISwipeActionsConfiguration? {
-        guard !managing, let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        guard !managing, managementTransition == nil, let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
         let action: UIContextualAction
         switch item {
+        case .preset(.trash) where !leading && session.trashHasItems:
+            action = UIContextualAction(style: .destructive, title: String(localized: "Empty Trash")) { [weak self] _, _, done in
+                done(false)
+                self?.emptyTrash()
+            }
+            action.image = UIImage(systemName: "trash")
         case let .favorite(id) where leading:
             action = UIContextualAction(style: .normal, title: String(localized: "Rename Favorite")) { [weak self] _, _, done in
                 done(self != nil)
@@ -1027,7 +1008,18 @@ extension SidebarViewController: UICollectionViewDelegate {
     func collectionView(
         _: UICollectionView, contextMenuConfigurationForItemAt indexPath: IndexPath, point _: CGPoint,
     ) -> UIContextMenuConfiguration? {
-        guard !managing, managementTransition == nil, case let .favorite(id)? = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        guard !managing, managementTransition == nil, let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        if case .preset(.trash) = item {
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                guard let self, !managing else { return nil }
+                let empty = UIAction(
+                    title: String(localized: "Empty Trash"), image: UIImage(systemName: "trash"),
+                    attributes: session.trashHasItems ? .destructive : [.destructive, .disabled],
+                ) { [weak self] _ in self?.emptyTrash() }
+                return UIMenu(children: [empty])
+            }
+        }
+        guard case let .favorite(id) = item else { return nil }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             guard let self, !managing, session.personalFavorites.contains(id) else { return nil }
             var navigation: [UIMenuElement] = []

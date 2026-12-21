@@ -25,6 +25,59 @@ struct JobTests {
     let scratch = Scratch()
     let operations = FileOperations(bootstrapRoot: "")
 
+    @Test
+    func sandboxCopyDirectoryMetadata() throws {
+        let source = scratch.directory("folder")
+        let target = scratch.directory("out")
+        let item = scratch.file("folder/item", contents: "bytes")
+        setExtendedAttribute("wiki.qaq.fila.test", to: "kept", at: source)
+        var times = [timeval(tv_sec: 1_000_000, tv_usec: 0), timeval(tv_sec: 1_000_000, tv_usec: 0)]
+        try #require(lutimes(source, &times) == 0)
+        let result = run(JobRequest(kind: .copy, sources: [source], destination: target))
+        try #require(result.code == .success)
+        let folder = scratch.path("out/folder")
+        #expect(extendedAttribute("wiki.qaq.fila.test", at: folder) == "kept")
+        #expect(metadata(of: folder)?.st_mtimespec.tv_sec == 1_000_000)
+        #expect(permissions(of: folder) == permissions(of: source))
+        #expect(try String(contentsOfFile: scratch.path("out/folder/item"), encoding: .utf8) == "bytes")
+        #expect(exists(item))
+    }
+
+    @Test(.enabled(if: geteuid() != 0))
+    func sandboxCopyDenialLeavesBothTreesIntact() throws {
+        let source = scratch.directory("folder")
+        let target = scratch.directory("out")
+        let blocked = scratch.directory("folder/blocked")
+        let item = scratch.file("folder/blocked/item", contents: "keep")
+        try #require(chmod(blocked, 0) == 0)
+        defer { _ = chmod(blocked, 0o755) }
+        let result = run(JobRequest(kind: .copy, sources: [source], destination: target))
+        #expect(result.code != .success)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: target).isEmpty)
+        try #require(chmod(blocked, 0o755) == 0)
+        #expect(try String(contentsOfFile: item, encoding: .utf8) == "keep")
+    }
+
+    @Test
+    func sandboxCopyFailureReportsTheRightEnd() throws {
+        let source = scratch.file("readable")
+        let destination = scratch.path("destination")
+        let job = FileJob(request: JobRequest(kind: .copy, sources: [source], destination: destination), operations: operations)
+        for code in [EPERM, EACCES, ENOSPC, EROFS] {
+            let tally = JobTally(job: job, report: { _ in })
+            errno = code
+            tally.recordCopyFailure(source: source, destination: destination)
+            #expect(tally.failure?.systemError == code)
+            #expect(tally.failure?.path == destination)
+        }
+        let missing = scratch.path("missing")
+        let tally = JobTally(job: job, report: { _ in })
+        errno = EACCES
+        tally.recordCopyFailure(source: missing, destination: destination)
+        #expect(tally.failure?.path == missing)
+        #expect(tally.failure?.systemError == EACCES)
+    }
+
     private func run(_ request: JobRequest, report: @escaping (JobProgress) -> Void = { _ in }) -> FilaFailure {
         FileJob(request: request, operations: operations).run(report: report)
     }

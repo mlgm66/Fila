@@ -46,12 +46,11 @@ final class PDFViewerViewController: TabContentViewController {
         view.addSubview(pdfView)
         view.addSubview(pageLabel)
         pdfView.snp.makeConstraints { make in
-            make.leading.trailing.equalToSuperview()
-            make.top.equalTo(view.safeAreaLayoutGuide)
+            make.top.leading.trailing.equalTo(view.safeAreaLayoutGuide)
             make.bottom.equalTo(pageLabel.snp.top).offset(-FilaUI.Spacing.small)
         }
         pageLabel.snp.makeConstraints { make in
-            make.leading.trailing.equalTo(view.layoutMarginsGuide)
+            make.leading.trailing.equalTo(view.safeAreaLayoutGuide).inset(FilaUI.Spacing.large)
             make.bottom.equalTo(view.safeAreaLayoutGuide).offset(-FilaUI.Spacing.small)
         }
         NotificationCenter.default.addObserver(
